@@ -49,6 +49,7 @@ import type {
   SearchItem,
 } from "./types";
 import { createTranscoder, type Transcoder } from "./transcoder";
+import { deleteFiles, loadFiles, pruneFiles, saveFile } from "./fileStore";
 import { buildZip } from "./zip";
 import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
 
@@ -135,6 +136,7 @@ const videoChoices: DownloadChoice[] = [
 const CORS_PROXY_URL =
   import.meta.env.VITE_CORS_PROXY_URL ?? "http://127.0.0.1:8787";
 const JOB_STORAGE_KEY = "pb-media-fetch-download-jobs";
+const ZIP_STORAGE_KEY = "pb-media-fetch-zips";
 const INITIAL_SEARCH_LIMIT = 12;
 const SEARCH_LIMIT_STEP = 12;
 const MAX_SEARCH_LIMIT = 60;
@@ -194,8 +196,10 @@ export default function App() {
   const [playlist, setPlaylist] = useState<PlaylistInfo | null>(null);
   const [isAutoPlaylist, setIsAutoPlaylist] = useState(true);
   const [zipPlaylist, setZipPlaylist] = useState(true);
-  const [zips, setZips] = useState<Record<string, ZipBatch>>({});
-  const zipsRef = useRef<Record<string, ZipBatch>>({});
+  const [zips, setZips] = useState<Record<string, ZipBatch>>(() => loadSavedZips());
+  const zipsRef = useRef<Record<string, ZipBatch>>(zips);
+  // Finished files are restored from IndexedDB after a reload; the ZIP step waits for it.
+  const [filesRestored, setFilesRestored] = useState(false);
   const [defaultChoice, setDefaultChoice] = useState<DownloadChoice>(
     audioChoices[2],
   );
@@ -243,10 +247,68 @@ export default function App() {
 
   useEffect(() => {
     zipsRef.current = zips;
+    saveZips(zips);
   }, [zips]);
+
+  // Restore finished files saved in IndexedDB (they only live in memory otherwise).
+  useEffect(() => {
+    let cancelled = false;
+    const initial = jobsRef.current.length ? jobsRef.current : jobs;
+    const doneIds = initial
+      .filter((job) => job.status === "done" && !job.downloadUrl)
+      .map((job) => job.id);
+    void loadFiles(doneIds).then((files) => {
+      if (cancelled) return;
+      void pruneFiles(new Set(initial.map((job) => job.id)));
+      setJobs((current) =>
+        current.map((job) => {
+          if (job.status !== "done" || job.downloadUrl) return job;
+          const blob = files.get(job.id);
+          if (blob) return { ...job, downloadUrl: URL.createObjectURL(blob) };
+          // The file was never stored (older version / storage full): fetch it again.
+          return {
+            ...job,
+            status: "queued",
+            stage: "Cần tải lại",
+            detail: "File chưa được lưu trước khi tải lại trang nên sẽ được tải lại.",
+            phase: "metadata",
+            progress: 0,
+            filename: undefined,
+          };
+        }),
+      );
+      setFilesRestored(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Leaving the page while files are pending would lose them: ask first.
+  const hasPendingWork =
+    jobs.some(
+      (job) =>
+        job.status === "queued" ||
+        job.status === "preparing" ||
+        job.status === "processing" ||
+        job.status === "fallback",
+    ) ||
+    Object.values(zips).some(
+      (zip) => zip.status === "waiting" || zip.status === "building",
+    );
+  useEffect(() => {
+    if (!hasPendingWork) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasPendingWork]);
 
   // When every job of a ZIP batch has finished, bundle its files into one archive.
   useEffect(() => {
+    if (!filesRestored) return;
     const batches = new Map<string, CartJob[]>();
     jobs.forEach((job) => {
       if (!job.zipBatch || !job.batchId) return;
@@ -273,7 +335,7 @@ export default function App() {
         void buildBatchZip(batchId);
       }
     });
-  }, [jobs]);
+  }, [jobs, filesRestored]);
 
   const queueStats = useMemo(() => getQueueStats(jobs), [jobs]);
   const completedPercent =
@@ -444,6 +506,7 @@ export default function App() {
 
   function retryJob(id: string) {
     cancelledJobsRef.current.delete(id);
+    void deleteFiles([id]);
     setJobs((current) =>
       current.map((job) => {
         if (job.id !== id) return job;
@@ -621,6 +684,7 @@ export default function App() {
         if (message.type === "DONE") {
           const blob = new Blob([message.buffer], { type: message.mimeType });
           const objectUrl = URL.createObjectURL(blob);
+          void saveFile(job.id, blob);
           const filename = safeFilename(
             `${job.filePrefix ?? ""}${stream.title || job.video.title}`,
             message.extension,
@@ -692,6 +756,7 @@ export default function App() {
         extension,
       );
       const objectUrl = URL.createObjectURL(blob);
+      void saveFile(job.id, blob);
       if (!job.zipBatch) triggerBrowserDownload(objectUrl, filename);
       updateJob(job.id, {
         status: "done",
@@ -813,6 +878,7 @@ export default function App() {
       if (target?.downloadUrl) URL.revokeObjectURL(target.downloadUrl);
       return current.filter((job) => job.id !== id);
     });
+    void deleteFiles([id]);
   }
 
   function clearFinishedJobs() {
@@ -826,15 +892,16 @@ export default function App() {
     zipsRef.current = remaining;
     setZips(remaining);
     setJobs((current) => {
-      current.forEach((job) => {
-        if (
-          (job.status === "done" ||
-            job.status === "error" ||
-            job.status === "cancelled") &&
-          job.downloadUrl
-        )
-          URL.revokeObjectURL(job.downloadUrl);
+      const finished = current.filter(
+        (job) =>
+          job.status === "done" ||
+          job.status === "error" ||
+          job.status === "cancelled",
+      );
+      finished.forEach((job) => {
+        if (job.downloadUrl) URL.revokeObjectURL(job.downloadUrl);
       });
+      void deleteFiles(finished.map((job) => job.id));
       return current.filter(
         (job) =>
           job.status !== "done" &&
@@ -1261,7 +1328,7 @@ export default function App() {
                     ) : null}
                     {(zip.status === "ready" || zip.status === "error") &&
                     done > 0 &&
-                    done !== zip.count ? (
+                    (done !== zip.count || !zip.url) ? (
                       <button
                         onClick={() => void buildBatchZip(batchId)}
                         className="btn-outline"
@@ -2085,6 +2152,38 @@ function loadSavedJobs(): CartJob[] {
     });
   } catch {
     return [];
+  }
+}
+
+function loadSavedZips(): Record<string, ZipBatch> {
+  try {
+    const parsed = JSON.parse(
+      window.localStorage.getItem(ZIP_STORAGE_KEY) ?? "{}",
+    ) as Record<string, ZipBatch>;
+    return Object.fromEntries(
+      Object.entries(parsed).map(([id, zip]) => [
+        id,
+        {
+          ...zip,
+          url: undefined,
+          // A ZIP interrupted mid-build is rebuilt once its files are restored.
+          status: zip.status === "building" ? "waiting" : zip.status,
+        },
+      ]),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function saveZips(zips: Record<string, ZipBatch>) {
+  try {
+    const serializable = Object.fromEntries(
+      Object.entries(zips).map(([id, { url: _url, ...zip }]) => [id, zip]),
+    );
+    window.localStorage.setItem(ZIP_STORAGE_KEY, JSON.stringify(serializable));
+  } catch {
+    // ZIP state stays in memory only.
   }
 }
 
