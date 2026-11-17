@@ -89,13 +89,33 @@ def validate_youtube_url(url: str) -> str:
     return url
 
 
+# Known yt-dlp failures -> (status, code, Vietnamese message, hint). Checked in order.
+YTDLP_ERROR_RULES: list[tuple[tuple[str, ...], int, str, str, str]] = [
+    (("private video",), 403, "video_private",
+     "Video này ở chế độ riêng tư.", "Chỉ tải được video công khai hoặc không công khai (unlisted)."),
+    (("sign in to confirm your age", "age-restricted", "inappropriate for some users"), 403, "age_restricted",
+     "Video bị giới hạn độ tuổi nên không tải được.", "Hãy thử video khác."),
+    (("not a bot", "too many requests", "http error 429"), 429, "youtube_rate_limited",
+     "YouTube đang tạm chặn vì có quá nhiều yêu cầu.", "Hãy đợi vài phút rồi thử lại."),
+    (("video unavailable", "this video has been removed", "is not available"), 404, "video_unavailable",
+     "Video không còn khả dụng (đã bị xóa hoặc chặn ở khu vực này).", "Hãy thử video khác."),
+    (("[youtube:tab]", "playlist does not exist", "the playlist does not exist"), 404, "playlist_not_found",
+     "Không tìm thấy playlist.", "Hãy kiểm tra lại link: playlist phải ở chế độ công khai hoặc không công khai (unlisted)."),
+]
+
+
 def handle_ytdlp_error(exc: Exception) -> HTTPException:
+    raw = ytdlp_error_detail(exc)
+    lowered = raw.lower()
+    for needles, status, code, message, hint in YTDLP_ERROR_RULES:
+        if any(needle in lowered for needle in needles):
+            return HTTPException(status_code=status, detail=api_error(code, message, hint))
     return HTTPException(
         status_code=502,
         detail=api_error(
             "extractor_error",
-            ytdlp_error_detail(exc),
-            "Direct URL của YouTube có thể hết hạn nhanh. Hãy thử lại ngay trước khi tải.",
+            "YouTube không phản hồi như mong đợi.",
+            "Hãy thử lại sau ít phút. Chi tiết: " + raw[:200],
         ),
     )
 
@@ -172,7 +192,7 @@ async def extract_stream(
             detail=api_error(
                 "format_not_found",
                 str(exc),
-                "Hãy thử chất lượng thấp hơn hoặc bật tải file gốc.",
+                "Hãy kiểm tra lại link, hoặc thử định dạng khác / bật Tải file gốc.",
             ),
         ) from exc
     except (DownloadError, ExtractorError) as exc:

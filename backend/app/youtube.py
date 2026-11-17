@@ -166,12 +166,12 @@ class YoutubeService:
     def _select_streams(self, info: dict[str, Any], format_id: str) -> list[StreamPart]:
         formats = info.get("formats") or []
         if not formats:
-            raise ValueError("Không tìm thấy định dạng có thể tải. Hãy thử video khác, cấu hình player client khác hoặc cookies.")
+            raise ValueError("Không tìm thấy video hoặc video không có luồng tải được (có thể đã bị xóa, riêng tư hoặc bị chặn).")
 
         if format_id in {"auto_audio", "mp3_128", "mp3_320", "mp3_256", "mp3_64"}:
             audio_candidates = [f for f in formats if _has_audio(f) and _is_media_file(f) and f.get("url")]
             if not audio_candidates:
-                raise ValueError("Không tìm thấy stream âm thanh có thể tải. Hãy thử video khác, cấu hình player client khác hoặc cookies.")
+                raise ValueError("Video này không có luồng âm thanh tải được.")
             fmt = max(audio_candidates, key=lambda f: (0 if _is_audio(f) else -1, f.get("abr") or f.get("tbr") or 0))
             return [_stream_part(fmt, "audio")]
 
@@ -195,7 +195,7 @@ class YoutubeService:
 
             if not video_candidates:
                 raise ValueError(f"Không tìm thấy stream video có thể tải ở mức {height}p trở xuống. Hãy thử chất lượng thấp hơn hoặc video khác.")
-            raise ValueError("Không tìm thấy stream âm thanh có thể tải. Hãy thử video khác, cấu hình player client khác hoặc cookies.")
+            raise ValueError("Video này không có luồng âm thanh tải được.")
 
         fmt = next((f for f in formats if f.get("format_id") == format_id and f.get("url")), None)
         if not fmt:

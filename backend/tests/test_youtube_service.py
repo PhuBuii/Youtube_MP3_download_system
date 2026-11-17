@@ -164,3 +164,38 @@ class PlaylistServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e.id for e in result.entries], ["a1", "c3"])
         self.assertEqual(result.entries[0].url, "https://www.youtube.com/watch?v=a1")
         self.assertEqual(result.skipped, 2)
+
+
+class FriendlyErrorTests(unittest.TestCase):
+    def map(self, raw: str):
+        from app.main import handle_ytdlp_error
+
+        exc = handle_ytdlp_error(Exception(raw))
+        return exc.status_code, exc.detail["code"], exc.detail["message"]
+
+    def test_unknown_playlist_is_404_in_vietnamese(self) -> None:
+        status, code, message = self.map(
+            "ERROR: [youtube:tab] PLxxxx: Unable to download API page: HTTP Error 400: Bad Request"
+        )
+        self.assertEqual((status, code), (404, "playlist_not_found"))
+        self.assertNotIn("HTTP Error", message)
+
+    def test_private_and_unavailable_videos(self) -> None:
+        self.assertEqual(self.map("ERROR: [youtube] abc: Private video. Sign in")[1], "video_private")
+        self.assertEqual(self.map("ERROR: [youtube] abc: Video unavailable")[1], "video_unavailable")
+
+    def test_unknown_error_keeps_detail_in_hint(self) -> None:
+        from app.main import handle_ytdlp_error
+
+        exc = handle_ytdlp_error(Exception("weird failure 123"))
+        self.assertEqual(exc.status_code, 502)
+        self.assertIn("weird failure 123", exc.detail["hint"])
+
+
+class StreamErrorMessageTests(unittest.TestCase):
+    def test_no_formats_message_is_for_end_users(self) -> None:
+        service = YoutubeService(Settings())
+        with self.assertRaises(ValueError) as context:
+            service._select_streams({"formats": []}, "mp3_128")
+        self.assertNotIn("player client", str(context.exception))
+        self.assertIn("bị xóa", str(context.exception))

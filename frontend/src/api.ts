@@ -47,8 +47,7 @@ async function getJson<T>(path: string, timeoutMs = API_TIMEOUT_MS): Promise<T> 
 }
 
 async function readErrorMessage(response: Response): Promise<string> {
-  const fallback =
-    `Request failed: ${response.status} ${response.statusText}`.trim();
+  const fallback = `Máy chủ trả về lỗi ${response.status}. Hãy thử lại sau ít phút.`;
   const contentType = response.headers.get("content-type") ?? "";
 
   if (contentType.includes("application/json")) {
@@ -56,6 +55,7 @@ async function readErrorMessage(response: Response): Promise<string> {
       | {
           detail?:
             | string
+            | unknown[]
             | {
                 code?: string;
                 message?: string;
@@ -63,6 +63,10 @@ async function readErrorMessage(response: Response): Promise<string> {
               };
         }
       | null;
+    // FastAPI request validation (422) returns a list of field errors.
+    if (Array.isArray(body?.detail)) {
+      return "Dữ liệu nhập chưa hợp lệ. Hãy kiểm tra lại link hoặc từ khóa.";
+    }
     if (typeof body?.detail === "string" && body.detail.trim()) {
       return withDownloadHint(body.detail.trim());
     }
@@ -81,8 +85,8 @@ async function readErrorMessage(response: Response): Promise<string> {
 }
 
 function withDownloadHint(message: string): string {
-  if (/no downloadable audio stream|không tìm thấy stream âm thanh/i.test(message)) {
-    return `${message} Hãy thử video khác hoặc tắt chế độ tự động MP3 128kbps để xem các định dạng khả dụng.`;
+  if (/no downloadable audio stream|không có luồng âm thanh/i.test(message)) {
+    return `${message} Hãy chọn "Chọn thủ công từng video..." ở mục Định dạng để xem các luồng khả dụng.`;
   }
   return message;
 }

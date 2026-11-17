@@ -388,6 +388,10 @@ export default function App() {
   async function handleSearch(event: FormEvent) {
     event.preventDefault();
     if (!query.trim()) return;
+    if (!looksLikeUrl(query.trim()) && query.trim().length < 2) {
+      setError("Hãy nhập ít nhất 2 ký tự hoặc dán một link YouTube.");
+      return;
+    }
 
     setError(null);
     setIsSearching(true);
