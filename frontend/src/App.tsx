@@ -1147,7 +1147,11 @@ export default function App() {
             </div>
           </details>
 
-          <button type="submit" disabled={isSearching} className="btn-primary w-full">
+          <button
+            type="submit"
+            disabled={isSearching || !query.trim()}
+            className="btn-primary w-full"
+          >
             {isSearching ? (
               <Loader2 className="h-4 w-4 animate-spin" />
             ) : queryIsPlaylist ? (
