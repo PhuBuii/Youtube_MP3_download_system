@@ -52,7 +52,7 @@ import { createTranscoder, type Transcoder } from "./transcoder";
 import { deleteFiles, loadFiles, pruneFiles, saveFile } from "./fileStore";
 import { fetchInChunks } from "./rangedFetch";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
-import { buildZip } from "./zip";
+import { buildZip, planZipParts, uniqueNames } from "./zip";
 import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
 
 type ProgressPhase =
@@ -79,10 +79,14 @@ type ZipBatch = {
   status: "waiting" | "building" | "ready" | "error";
   url?: string;
   filename?: string;
+  /** Set when the playlist is over 4 GB and was split into several archives. */
+  parts?: ZipPart[];
   count?: number;
   size?: number;
   error?: string;
 };
+
+type ZipPart = { url: string; filename: string; size: number };
 
 type CartJob = {
   id: string;
@@ -929,7 +933,7 @@ export default function App() {
     const remaining = Object.fromEntries(
       Object.entries(zipsRef.current).filter(([, zip]) => {
         const keep = zip.status === "waiting" || zip.status === "building";
-        if (!keep && zip.url) URL.revokeObjectURL(zip.url);
+        if (!keep) revokeZipUrls(zip);
         return keep;
       }),
     );
@@ -957,9 +961,7 @@ export default function App() {
 
   function updateZip(batchId: string, patch: Partial<ZipBatch>) {
     const current = zipsRef.current[batchId];
-    if (patch.url && current?.url && current.url !== patch.url) {
-      URL.revokeObjectURL(current.url);
-    }
+    if (current && patch.url && current.url !== patch.url) revokeZipUrls(current);
     const next = {
       ...zipsRef.current,
       [batchId]: { ...(current ?? { title: "Playlist", status: "waiting" }), ...patch },
@@ -977,22 +979,30 @@ export default function App() {
         (job) => job.batchId === batchId && job.status === "done" && job.downloadUrl && job.filename,
       );
       if (files.length === 0) throw new Error("Chưa có file nào tải xong để nén.");
+      // Names are made unique across the whole playlist, not per part.
+      const names = uniqueNames(files.map((job) => job.filename as string));
       const entries = await Promise.all(
-        files.map(async (job) => ({
-          name: job.filename as string,
+        files.map(async (job, index) => ({
+          name: names[index],
           data: await (await fetch(job.downloadUrl as string)).blob(),
         })),
       );
-      const blob = await buildZip(entries);
-      const url = URL.createObjectURL(blob);
-      const filename = safeFilename(zip.title, "zip");
-      triggerBrowserDownload(url, filename);
+      const plan = planZipParts(entries.map((entry) => ({ name: entry.name, size: entry.data.size })));
+      const parts: ZipPart[] = [];
+      for (let index = 0; index < plan.length; index += 1) {
+        const blob = await buildZip(plan[index].map((entryIndex) => entries[entryIndex]));
+        const label = plan.length > 1 ? `${zip.title} (phần ${index + 1})` : zip.title;
+        const part = { url: URL.createObjectURL(blob), filename: safeFilename(label, "zip"), size: blob.size };
+        triggerBrowserDownload(part.url, part.filename);
+        parts.push(part);
+      }
       updateZip(batchId, {
         status: "ready",
-        url,
-        filename,
+        url: parts[0].url,
+        filename: parts[0].filename,
+        parts: parts.length > 1 ? parts : undefined,
         count: files.length,
-        size: blob.size,
+        size: parts.reduce((sum, part) => sum + part.size, 0),
       });
     } catch (err) {
       updateZip(batchId, {
@@ -1381,16 +1391,20 @@ export default function App() {
                           : zip.status === "building"
                             ? "Đang nén..."
                             : zip.status === "ready"
-                              ? `${zip.count} file · ${formatBytes(zip.size)}${skipped ? ` · không gồm ${skipped}` : ""}`
+                              ? `${zip.count} file · ${formatBytes(zip.size)}${zip.parts ? ` · chia ${zip.parts.length} phần (giới hạn 4 GB/ZIP)` : ""}${skipped ? ` · không gồm ${skipped}` : ""}`
                               : zip.error}
                       </p>
                     </div>
-                    {zip.status === "ready" && zip.url ? (
-                      <a href={zip.url} download={zip.filename} className="btn-outline">
-                        <FileDown className="h-4 w-4" />
-                        Lưu ZIP
-                      </a>
-                    ) : null}
+                    {zip.status === "ready" && zip.url
+                      ? (zip.parts ?? [{ url: zip.url, filename: zip.filename ?? "playlist.zip", size: zip.size ?? 0 }]).map(
+                          (part, index, all) => (
+                            <a key={part.url} href={part.url} download={part.filename} className="btn-outline">
+                              <FileDown className="h-4 w-4" />
+                              {all.length > 1 ? `Phần ${index + 1}` : "Lưu ZIP"}
+                            </a>
+                          ),
+                        )
+                      : null}
                     {(zip.status === "ready" || zip.status === "error") &&
                     done > 0 &&
                     (done !== zip.count || !zip.url) ? (
@@ -2193,6 +2207,7 @@ function loadSavedZips(): Record<string, ZipBatch> {
         {
           ...zip,
           url: undefined,
+          parts: undefined,
           // A ZIP interrupted mid-build is rebuilt once its files are restored.
           status: zip.status === "building" ? "waiting" : zip.status,
         },
@@ -2203,10 +2218,17 @@ function loadSavedZips(): Record<string, ZipBatch> {
   }
 }
 
+function revokeZipUrls(zip: ZipBatch) {
+  if (zip.url) URL.revokeObjectURL(zip.url);
+  zip.parts?.forEach((part) => {
+    if (part.url !== zip.url) URL.revokeObjectURL(part.url);
+  });
+}
+
 function saveZips(zips: Record<string, ZipBatch>) {
   try {
     const serializable = Object.fromEntries(
-      Object.entries(zips).map(([id, { url: _url, ...zip }]) => [id, zip]),
+      Object.entries(zips).map(([id, { url: _url, parts: _parts, ...zip }]) => [id, zip]),
     );
     window.localStorage.setItem(ZIP_STORAGE_KEY, JSON.stringify(serializable));
   } catch {

@@ -2,10 +2,12 @@
 // MP3/MP4 are already compressed, so deflate would only cost CPU. The archive is
 // assembled as a Blob of parts, so file data is not copied into one huge buffer.
 // Limits: classic ZIP (no ZIP64) -> each file and the whole archive must stay < 4 GB.
+// Bigger playlists are split into several archives with planZipParts().
 
 export type ZipEntry = { name: string; data: Blob };
 
-const MAX_ZIP_BYTES = 0xffffffff;
+export const MAX_ZIP_BYTES = 0xffffffff;
+const END_RECORD_BYTES = 22;
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -46,6 +48,40 @@ export function uniqueNames(names: string[]): string[] {
       ? `${name.slice(0, dot)} (${count})${name.slice(dot)}`
       : `${name} (${count})`;
   });
+}
+
+/** Bytes one entry adds to an archive: local header + data + central directory record. */
+function entryBytes(nameBytes: number, size: number): number {
+  return 30 + 46 + 2 * nameBytes + size;
+}
+
+/**
+ * Group entries (in order) into archives that each stay under `limit` bytes.
+ * Returns index lists, e.g. [[0, 1, 2], [3, 4]]. One part when everything fits.
+ */
+export function planZipParts(
+  entries: { name: string; size: number }[],
+  limit = MAX_ZIP_BYTES,
+): number[][] {
+  const encoder = new TextEncoder();
+  const parts: number[][] = [];
+  let current: number[] = [];
+  let used = END_RECORD_BYTES;
+  entries.forEach((entry, index) => {
+    const bytes = entryBytes(encoder.encode(entry.name).length, entry.size);
+    if (END_RECORD_BYTES + bytes > limit) {
+      throw new Error(`File "${entry.name}" lớn hơn 4 GB, không thể đưa vào ZIP. Hãy tải riêng file này.`);
+    }
+    if (current.length > 0 && used + bytes > limit) {
+      parts.push(current);
+      current = [];
+      used = END_RECORD_BYTES;
+    }
+    current.push(index);
+    used += bytes;
+  });
+  if (current.length > 0) parts.push(current);
+  return parts;
 }
 
 export async function buildZip(entries: ZipEntry[], now = new Date()): Promise<Blob> {

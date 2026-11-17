@@ -52,3 +52,25 @@ test("buildZip writes a valid stored archive with UTF-8 names", async () => {
   }
   assert.deepEqual(found, [["01 - Bài hát.mp3", 3], ["02 - Song.mp3", 5]]);
 });
+
+test("planZipParts keeps everything in one part when it fits", () => {
+  assert.deepEqual(zip.planZipParts([{ name: "a.mp3", size: 10 }, { name: "b.mp3", size: 10 }], 1000), [[0, 1]]);
+});
+
+test("planZipParts splits in order so each part stays under the limit", () => {
+  // each entry: 76 + 2*5 + 100 = 186 bytes; end record 22 -> 2 entries per 400-byte part
+  const entries = Array.from({ length: 5 }, (_, i) => ({ name: `${i}.mp3`, size: 100 }));
+  const plan = zip.planZipParts(entries, 400);
+  assert.deepEqual(plan, [[0, 1], [2, 3], [4]]);
+});
+
+test("planZipParts rejects a single file too large for any ZIP", () => {
+  assert.throws(() => zip.planZipParts([{ name: "huge.mp4", size: 500 }], 400), /4 GB/);
+});
+
+test("planZipParts default limit splits a 6 GB playlist into 2 parts", () => {
+  const gb = 1024 ** 3;
+  const plan = zip.planZipParts(Array.from({ length: 6 }, (_, i) => ({ name: `${i}.mp4`, size: gb })));
+  assert.equal(plan.length, 2);
+  assert.deepEqual(plan.flat(), [0, 1, 2, 3, 4, 5]);
+});
