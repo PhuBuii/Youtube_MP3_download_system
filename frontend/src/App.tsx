@@ -1966,6 +1966,7 @@ function warmLabel(status: WarmStatus) {
 
 function diagnosticLabel(status: DiagnosticItem["status"]) {
   const labels: Record<DiagnosticItem["status"], string> = {
+    idle: "Chưa chạy",
     checking: "Đang kiểm",
     ok: "OK",
     warning: "Cảnh báo",
@@ -1976,6 +1977,7 @@ function diagnosticLabel(status: DiagnosticItem["status"]) {
 
 function diagnosticClass(status: DiagnosticItem["status"]) {
   const classes: Record<DiagnosticItem["status"], string> = {
+    idle: "bg-subtle text-muted",
     checking: "bg-accent/15 text-accent",
     ok: "bg-ok/15 text-ok",
     warning: "bg-warn/15 text-warn",
@@ -1989,37 +1991,37 @@ function initialDiagnostics(): DiagnosticItem[] {
     {
       id: "api-url",
       label: "API base URL",
-      status: "warning",
+      status: "idle",
       detail: API_BASE_URL,
     },
     {
       id: "worker-url",
       label: "CORS Worker URL",
-      status: "warning",
+      status: "idle",
       detail: CORS_PROXY_URL,
     },
     {
       id: "isolation",
       label: "Cross-origin isolation",
-      status: "warning",
+      status: "idle",
       detail: "Chưa kiểm tra.",
     },
     {
       id: "backend",
       label: "Backend /health",
-      status: "warning",
+      status: "idle",
       detail: "Chưa kiểm tra.",
     },
     {
       id: "ffmpeg-wasm",
       label: "FFmpeg wasm",
-      status: "warning",
+      status: "idle",
       detail: "Chưa kiểm tra.",
     },
     {
       id: "worker-cors",
       label: "Worker CORS",
-      status: "warning",
+      status: "idle",
       detail: "Chưa kiểm tra.",
     },
   ];

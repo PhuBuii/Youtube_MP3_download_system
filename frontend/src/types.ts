@@ -69,7 +69,7 @@ export type DownloadChoice = {
   hasVideo?: boolean;
 };
 
-export type DiagnosticStatus = "checking" | "ok" | "warning" | "error";
+export type DiagnosticStatus = "idle" | "checking" | "ok" | "warning" | "error";
 
 export type DiagnosticItem = {
   id: string;
