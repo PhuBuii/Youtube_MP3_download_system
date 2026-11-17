@@ -1,20 +1,39 @@
-import type { ExtractStreamResponse, Metadata, SearchItem } from "./types";
+import type {
+  ExtractStreamResponse,
+  Metadata,
+  PlaylistInfo,
+  SearchItem,
+} from "./types";
 
 export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
 
 const API_TIMEOUT_MS = 30000;
+// yt-dlp needs ~10-15s per video (more when several jobs run at once), and large
+// playlists take a while to page through.
+const EXTRACT_TIMEOUT_MS = 120000;
+const PLAYLIST_TIMEOUT_MS = 120000;
 
-async function getJson<T>(path: string): Promise<T> {
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+async function getJson<T>(path: string, timeoutMs = API_TIMEOUT_MS): Promise<T> {
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch(`${API_BASE_URL}${path}`, {
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(await readErrorMessage(response));
+      throw new ApiError(await readErrorMessage(response), response.status);
     }
     return response.json() as Promise<T>;
   } catch (error) {
@@ -78,8 +97,18 @@ export async function searchVideos(
   return data.results;
 }
 
+export function getPlaylist(url: string): Promise<PlaylistInfo> {
+  return getJson<PlaylistInfo>(
+    `/api/playlist?url=${encodeURIComponent(url)}`,
+    PLAYLIST_TIMEOUT_MS,
+  );
+}
+
 export function getMetadata(url: string): Promise<Metadata> {
-  return getJson<Metadata>(`/api/metadata?url=${encodeURIComponent(url)}`);
+  return getJson<Metadata>(
+    `/api/metadata?url=${encodeURIComponent(url)}`,
+    EXTRACT_TIMEOUT_MS,
+  );
 }
 
 export function extractStream(
@@ -88,6 +117,7 @@ export function extractStream(
 ): Promise<ExtractStreamResponse> {
   return getJson<ExtractStreamResponse>(
     `/api/extract-stream?url=${encodeURIComponent(url)}&format=${encodeURIComponent(formatId)}`,
+    EXTRACT_TIMEOUT_MS,
   );
 }
 

@@ -2,23 +2,48 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Theme tokens as "R G B" so Tailwind can apply alpha (bg-accent/15). */
 :root {
-  color: #162033;
-  background: #eef3f8;
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  --bg: 245 245 255;
+  --card: 255 255 255;
+  --fg: 42 42 74;
+  --muted: 108 108 138;
+  --line: 224 224 240;
+  --subtle: 238 238 250;
+  --primary: 42 42 74;
+  --primary-fg: 255 255 255;
+  --accent: 91 91 214;
+  --ok: 22 135 94;
+  --warn: 180 110 10;
+  --danger: 210 50 60;
+  color-scheme: light;
 }
 
+:root[data-theme="dark"] {
+  --bg: 17 17 28;
+  --card: 24 24 38;
+  --fg: 232 232 246;
+  --muted: 150 150 178;
+  --line: 46 46 68;
+  --subtle: 34 34 52;
+  --primary: 232 232 246;
+  --primary-fg: 24 24 38;
+  --accent: 140 140 255;
+  --ok: 70 200 140;
+  --warn: 235 175 70;
+  --danger: 250 110 115;
+  color-scheme: dark;
+}
+
+html,
 body {
   min-width: 320px;
-  min-height: 100vh;
   margin: 0;
-  background:
-    radial-gradient(circle at 16% 6%, rgba(15, 118, 110, 0.12), transparent 28rem),
-    radial-gradient(circle at 84% 0%, rgba(37, 99, 235, 0.1), transparent 26rem),
-    #eef3f8;
+  background: rgb(var(--bg));
+  color: rgb(var(--fg));
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 button,
@@ -27,53 +52,49 @@ select {
   font: inherit;
 }
 
-button {
-  -webkit-tap-highlight-color: transparent;
-}
-
 ::selection {
-  color: #ffffff;
-  background: #0f766e;
+  color: rgb(var(--primary-fg));
+  background: rgb(var(--accent));
 }
 
-.range-progress::-webkit-progress-bar {
-  background-color: #dbe5ef;
-  border-radius: 999px;
-}
-
-.range-progress::-webkit-progress-value {
-  background: linear-gradient(90deg, #0f766e, #2563eb);
-  border-radius: 999px;
-}
-
-.range-progress::-moz-progress-bar {
-  background: linear-gradient(90deg, #0f766e, #2563eb);
-  border-radius: 999px;
+@layer components {
+  .card {
+    @apply rounded-lg border border-line bg-card;
+  }
+  .field-label {
+    @apply block text-sm font-medium;
+  }
+  .field {
+    @apply h-10 w-full rounded-md border border-line bg-bg px-3 text-sm text-fg outline-none transition placeholder:text-muted/70 focus:border-accent focus:ring-2 focus:ring-accent/20;
+  }
+  .btn-primary {
+    @apply inline-flex h-10 items-center justify-center gap-2 rounded-md bg-primary px-4 text-sm font-medium text-primary-fg transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-outline {
+    @apply inline-flex h-9 items-center justify-center gap-2 rounded-md border border-line bg-card px-3 text-sm font-medium transition hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-ghost {
+    @apply inline-flex h-9 items-center justify-center gap-1.5 rounded-md px-3 text-sm font-medium transition hover:bg-subtle;
+  }
+  .icon-btn {
+    @apply inline-flex h-8 w-8 items-center justify-center rounded-md border border-line text-muted transition hover:bg-subtle hover:text-fg;
+  }
+  .badge {
+    @apply inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[11px] font-medium;
+  }
+  .switch {
+    @apply relative h-5 w-9 shrink-0 cursor-pointer appearance-none rounded-full bg-line transition checked:bg-primary;
+  }
+  .switch::after {
+    content: "";
+    @apply absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-card shadow transition;
+  }
+  .switch:checked::after {
+    transform: translateX(1rem);
+  }
 }
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: #cbd5e1 transparent;
-}
-
-*::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-
-*::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-*::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
-  border: 3px solid transparent;
-  border-radius: 999px;
-  background-clip: padding-box;
-}
-
-*::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
-  border: 3px solid transparent;
-  background-clip: padding-box;
+  scrollbar-color: rgb(var(--line)) transparent;
 }

@@ -8,6 +8,21 @@ export function formatDuration(totalSeconds?: number | null): string {
   return hours > 0 ? `${hours}:${mm}:${ss}` : `${minutes}:${ss}`;
 }
 
+/** True when a YouTube URL points at a playlist (has a non-empty `list=` param). */
+export function isPlaylistUrl(value: string): boolean {
+  try {
+    const url = new URL(value.trim());
+    const host = url.hostname.toLowerCase();
+    const isYoutube =
+      host === "youtu.be" ||
+      host === "youtube.com" ||
+      host.endsWith(".youtube.com");
+    return isYoutube && Boolean(url.searchParams.get("list")?.trim());
+  } catch {
+    return false;
+  }
+}
+
 export function safeFilename(value: string, extension: string): string {
   const basename = value
     .normalize("NFKD")

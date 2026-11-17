@@ -9,7 +9,22 @@
     />
     <link rel="icon" type="image/png" href="/pb-logo.png" />
     <link rel="apple-touch-icon" href="/pb-logo.png" />
-    <title>PB Media Fetch - MP3/MP4 Downloader</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      crossorigin="anonymous"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+    />
+    <script>
+      // Apply the saved theme before first paint to avoid a light flash.
+      try {
+        var t = localStorage.getItem("pb-media-fetch-theme");
+        if (!t) t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        document.documentElement.dataset.theme = t;
+      } catch (e) {}
+    </script>
+    <title>PB Media Fetch</title>
   </head>
   <body>
     <div id="root"></div>

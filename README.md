@@ -17,7 +17,29 @@ backend/              FastAPI API metadata/direct stream
 cloudflare-worker/    Worker CORS/range proxy
 ```
 
-## Chạy local
+## Chạy nhanh (1 lệnh)
+
+```bash
+./run.sh            # tự cài dependency nếu thiếu, chạy Backend + Cloudflare Worker + Frontend
+./run.sh --install  # ép cài lại dependency
+```
+
+Mở http://127.0.0.1:5173, Ctrl+C để dừng tất cả. Log từng service nằm trong `.logs/`.
+Trên Windows chạy bằng Git Bash. Đổi port bằng biến `BACKEND_PORT`, `WORKER_PORT`, `FRONTEND_PORT`
+(nhớ cập nhật `frontend/.env` và `FRONTEND_ORIGINS`/`ALLOWED_ORIGINS` tương ứng).
+
+## Tải playlist
+
+- Dán link playlist (`youtube.com/playlist?list=...` hoặc `watch?v=...&list=...`): backend gọi
+  `GET /api/playlist?url=...` để trích xuất từng video (bỏ qua video riêng tư/đã xóa, tối đa
+  `PLAYLIST_MAX_ITEMS`, mặc định 300).
+- Bật "Tự tải cả playlist" (mặc định): mọi video được thêm vào hàng đợi và bắt đầu tải ngay,
+  tên file đánh số theo thứ tự playlist (`01 - ...mp3`).
+- Bật "Nén playlist thành 1 file ZIP" (mặc định): khi cả playlist xong, trình duyệt lưu một file
+  `Tên playlist.zip` thay vì từng file. ZIP tạo ngay trong browser (không nén lại vì MP3/MP4 đã nén),
+  giới hạn 4 GB mỗi playlist.
+
+## Chạy local từng phần
 
 ### 1. Backend
 
@@ -85,7 +107,7 @@ Cross-Origin-Resource-Policy: cross-origin
 
 ```env
 FRONTEND_ORIGINS=https://your-frontend-domain
-YTDLP_PLAYER_CLIENTS=web,mweb,ios,android
+YTDLP_PLAYER_CLIENTS=
 YTDLP_POT_PROVIDER=bgutil
 YTDLP_BGUTIL_BASE_URL=http://127.0.0.1:4416
 RATE_LIMIT_WINDOW_SECONDS=60

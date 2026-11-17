@@ -9,7 +9,7 @@ from yt_dlp.utils import DownloadError, ExtractorError
 
 from app.config import Settings, get_settings
 from app.schemas import ErrorDetail
-from app.schemas import DebugFormatsResponse, ExtractStreamResponse, MetadataResponse, SearchResponse
+from app.schemas import DebugFormatsResponse, ExtractStreamResponse, MetadataResponse, PlaylistResponse, SearchResponse
 from app.youtube import YoutubeService
 
 
@@ -116,6 +116,29 @@ async def search(
         if q.startswith(("http://", "https://")):
             q = validate_youtube_url(q)
         return SearchResponse(results=await service.search(q, limit=limit))
+    except (DownloadError, ExtractorError) as exc:
+        raise handle_ytdlp_error(exc) from exc
+
+
+@app.get("/api/playlist", response_model=PlaylistResponse)
+async def playlist(
+    url: str = Query(min_length=8),
+    limit: int | None = Query(default=None, ge=1, le=1000),
+    _: None = Depends(enforce_rate_limit),
+    service: YoutubeService = Depends(get_youtube_service),
+) -> PlaylistResponse:
+    try:
+        url = validate_youtube_url(url)
+        return await service.playlist(url, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=api_error(
+                "playlist_not_found",
+                str(exc),
+                "Hãy kiểm tra playlist ở chế độ công khai hoặc không công khai (unlisted), không phải riêng tư.",
+            ),
+        ) from exc
     except (DownloadError, ExtractorError) as exc:
         raise handle_ytdlp_error(exc) from exc
 

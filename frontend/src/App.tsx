@@ -1,24 +1,24 @@
 import {
-  Activity,
-  CheckCircle2,
-  Clock3,
-  Cpu,
+  Archive,
+  ChevronDown,
+  Download,
   FileDown,
-  RefreshCcw,
+  ListMusic,
   Loader2,
+  Moon,
   Music2,
   Pause,
   Play,
-  PlusCircle,
+  Plus,
+  RefreshCcw,
   Search,
-  ShoppingCart,
+  Sun,
   Trash2,
   Video,
   X,
 } from "lucide-react";
 import {
   FormEvent,
-  ReactNode,
   useEffect,
   useMemo,
   useRef,
@@ -27,9 +27,11 @@ import {
 
 import {
   API_BASE_URL,
+  ApiError,
   checkBackendHealth,
   extractStream,
   getMetadata,
+  getPlaylist,
   searchVideos,
 } from "./api";
 import {
@@ -43,9 +45,12 @@ import type {
   DownloadChoice,
   ExtractStreamResponse,
   Metadata,
+  PlaylistInfo,
   SearchItem,
 } from "./types";
-import { formatDuration, safeFilename } from "./utils";
+import { createTranscoder, type Transcoder } from "./transcoder";
+import { buildZip } from "./zip";
+import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
 
 type ProgressPhase =
   | "metadata"
@@ -66,6 +71,16 @@ type JobStatus =
   | "error";
 type WarmStatus = "idle" | "warming" | "ready" | "error";
 
+type ZipBatch = {
+  title: string;
+  status: "waiting" | "building" | "ready" | "error";
+  url?: string;
+  filename?: string;
+  count?: number;
+  size?: number;
+  error?: string;
+};
+
 type CartJob = {
   id: string;
   video: SearchItem;
@@ -76,6 +91,14 @@ type CartJob = {
   phase: ProgressPhase;
   progress: number;
   useOriginal?: boolean;
+  /** Shown under a finished job, e.g. why it fell back to the original file. */
+  note?: string;
+  /** "03 - " style prefix for playlist items so files sort in playlist order. */
+  filePrefix?: string;
+  playlistTitle?: string;
+  /** Jobs added together from one playlist share a batch; zipBatch => one ZIP at the end. */
+  batchId?: string;
+  zipBatch?: boolean;
   startedAt?: number;
   updatedAt?: number;
   filename?: string;
@@ -115,13 +138,37 @@ const JOB_STORAGE_KEY = "pb-media-fetch-download-jobs";
 const INITIAL_SEARCH_LIMIT = 12;
 const SEARCH_LIMIT_STEP = 12;
 const MAX_SEARCH_LIMIT = 60;
-const STREAM_TIMEOUT_MS = 120000;
+const STREAM_IDLE_TIMEOUT_MS = 30000;
+const THEME_STORAGE_KEY = "pb-media-fetch-theme";
+
+type Theme = "light" | "dark";
+
+function loadTheme(): Theme {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore
+  }
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
+const RATE_LIMIT_RETRIES = 4;
+const RATE_LIMIT_BASE_WAIT_MS = 15000;
+
+const presetChoices: DownloadChoice[] = [...audioChoices, ...videoChoices];
+
+function presetKey(choice: DownloadChoice) {
+  return `${choice.mediaType}-${choice.bitrate ?? choice.resolution ?? ""}`;
+}
 
 export default function App() {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchItem[]>([]);
   const [jobs, setJobs] = useState<CartJob[]>(() => loadSavedJobs());
-  const [isAuto128k, setIsAuto128k] = useState(true);
+  const [manualPick, setManualPick] = useState(false);
+  const [theme, setTheme] = useState<Theme>(() => loadTheme());
   const [useOriginalFile, setUseOriginalFile] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
@@ -144,13 +191,21 @@ export default function App() {
   );
   const [isCheckingDiagnostics, setIsCheckingDiagnostics] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [playlist, setPlaylist] = useState<PlaylistInfo | null>(null);
+  const [isAutoPlaylist, setIsAutoPlaylist] = useState(true);
+  const [zipPlaylist, setZipPlaylist] = useState(true);
+  const [zips, setZips] = useState<Record<string, ZipBatch>>({});
+  const zipsRef = useRef<Record<string, ZipBatch>>({});
+  const [defaultChoice, setDefaultChoice] = useState<DownloadChoice>(
+    audioChoices[2],
+  );
 
   const jobsRef = useRef<CartJob[]>([]);
   const runningRef = useRef(new Set<string>());
   const queueEnabledRef = useRef(false);
-  const preloadWorkerRef = useRef<Worker | null>(null);
+  const preloadWorkerRef = useRef<Transcoder | null>(null);
   const preloadStartedRef = useRef(false);
-  const activeWorkersRef = useRef(new Map<string, Worker>());
+  const activeWorkersRef = useRef(new Map<string, Transcoder>());
   const activeAbortRef = useRef(new Map<string, AbortController>());
   const cancelResolversRef = useRef(new Map<string, () => void>());
   const cancelledJobsRef = useRef(new Set<string>());
@@ -177,10 +232,55 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Theme still applies for this session.
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    zipsRef.current = zips;
+  }, [zips]);
+
+  // When every job of a ZIP batch has finished, bundle its files into one archive.
+  useEffect(() => {
+    const batches = new Map<string, CartJob[]>();
+    jobs.forEach((job) => {
+      if (!job.zipBatch || !job.batchId) return;
+      batches.set(job.batchId, [...(batches.get(job.batchId) ?? []), job]);
+    });
+    batches.forEach((batchJobs, batchId) => {
+      const zip = zipsRef.current[batchId];
+      if (!zip) {
+        // Restored after a reload: track it again so it still ends in a ZIP.
+        updateZip(batchId, {
+          title: batchJobs[0].playlistTitle ?? "Playlist",
+          status: "waiting",
+        });
+        return;
+      }
+      if (zip.status !== "waiting") return;
+      const finished = batchJobs.every(
+        (job) =>
+          job.status === "done" ||
+          job.status === "error" ||
+          job.status === "cancelled",
+      );
+      if (finished && batchJobs.some((job) => job.downloadUrl)) {
+        void buildBatchZip(batchId);
+      }
+    });
+  }, [jobs]);
+
   const queueStats = useMemo(() => getQueueStats(jobs), [jobs]);
   const completedPercent =
     jobs.length > 0 ? Math.round((queueStats.done / jobs.length) * 100) : 0;
+  const queryIsPlaylist = isPlaylistUrl(query);
   const canLoadMore =
+    !playlist &&
     Boolean(lastSearchQuery) &&
     !looksLikeUrl(lastSearchQuery) &&
     results.length >= searchLimit &&
@@ -213,14 +313,32 @@ export default function App() {
 
     setError(null);
     setIsSearching(true);
+    const nextQuery = query.trim();
+    const isPlaylist = isPlaylistUrl(nextQuery);
     try {
-      const nextQuery = query.trim();
       setLastSearchQuery(nextQuery);
       setSearchLimit(INITIAL_SEARCH_LIMIT);
-      setResults(await searchVideos(nextQuery, INITIAL_SEARCH_LIMIT));
+      if (isPlaylist) {
+        const info = await getPlaylist(nextQuery);
+        setPlaylist(info);
+        setResults(info.entries);
+        if (isAutoPlaylist) enqueuePlaylist(info, defaultChoice);
+        return;
+      }
+      setPlaylist(null);
+      const found = await searchVideos(nextQuery, INITIAL_SEARCH_LIMIT);
+      setResults(found);
+      // A single video URL needs no extra click: queue it (or open the picker).
+      if (looksLikeUrl(nextQuery) && found.length === 1) {
+        void handleDownloadClick(found[0]);
+      }
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Không thể tìm kiếm video.",
+        err instanceof Error
+          ? err.message
+          : isPlaylist
+            ? "Không trích xuất được playlist."
+            : "Không thể tìm kiếm video.",
       );
     } finally {
       setIsSearching(false);
@@ -250,8 +368,9 @@ export default function App() {
 
   async function handleDownloadClick(video: SearchItem) {
     setError(null);
-    if (isAuto128k) {
-      addJob(video, { mediaType: "audio", bitrate: "128k" }, useOriginalFile);
+    if (!manualPick) {
+      addJob(video, defaultChoice, useOriginalFile);
+      startQueue();
       return;
     }
 
@@ -278,21 +397,37 @@ export default function App() {
     choice: DownloadChoice,
     useOriginal = useOriginalFile,
   ) {
-    const id = `${video.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    setJobs((current) => [
-      ...current,
-      {
-        id,
-        video,
-        choice,
-        useOriginal,
-        status: "queued",
-        stage: "Đang chờ",
-        detail: "Đã thêm vào hàng đợi. Bấm Bắt đầu để xử lý.",
-        phase: "metadata",
-        progress: 0,
-      },
-    ]);
+    const job = makeJob(video, choice, useOriginal);
+    setJobs((current) => [...current, job]);
+  }
+
+  /** Queue every video of a playlist and start processing right away. */
+  function enqueuePlaylist(info: PlaylistInfo, choice: DownloadChoice) {
+    const width = Math.max(2, String(info.entries.length).length);
+    const batchId = `${info.id}-${Date.now()}`;
+    const active = new Set(
+      jobsRef.current
+        .filter((job) => job.status !== "error" && job.status !== "cancelled")
+        .map((job) => `${job.video.id}|${presetKey(job.choice)}`),
+    );
+    const newJobs = info.entries
+      .map((video, index) =>
+        makeJob(video, choice, useOriginalFile, {
+          filePrefix: `${String(index + 1).padStart(width, "0")} - `,
+          playlistTitle: info.title,
+          batchId,
+          zipBatch: zipPlaylist,
+        }),
+      )
+      .filter((job) => !active.has(`${job.video.id}|${presetKey(job.choice)}`));
+
+    if (newJobs.length === 0) {
+      setError("Toàn bộ video trong playlist đã có trong hàng đợi.");
+      return;
+    }
+    if (zipPlaylist) updateZip(batchId, { title: info.title, status: "waiting" });
+    setJobs((current) => [...current, ...newJobs]);
+    startQueue();
   }
 
   function startQueue() {
@@ -325,6 +460,7 @@ export default function App() {
           filename: undefined,
           downloadUrl: undefined,
           error: undefined,
+          note: undefined,
         };
       }),
     );
@@ -385,10 +521,7 @@ export default function App() {
     });
 
     try {
-      const stream = await extractStream(
-        job.video.url,
-        toBackendFormatId(job.choice),
-      );
+      const stream = await extractStreamWithRetry(job);
       if (cancelledJobsRef.current.has(job.id)) return;
       updateJob(job.id, {
         status: "processing",
@@ -425,16 +558,39 @@ export default function App() {
     }
   }
 
+  /** Playlists fire many requests; back off and retry when the backend rate-limits us. */
+  async function extractStreamWithRetry(job: CartJob) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await extractStream(job.video.url, toBackendFormatId(job.choice));
+      } catch (err) {
+        const rateLimited = err instanceof ApiError && err.status === 429;
+        if (
+          !rateLimited ||
+          attempt >= RATE_LIMIT_RETRIES ||
+          cancelledJobsRef.current.has(job.id)
+        ) {
+          throw err;
+        }
+        const waitMs = RATE_LIMIT_BASE_WAIT_MS * (attempt + 1);
+        updateJob(job.id, {
+          stage: "Đang chờ giới hạn tần suất",
+          detail: `Backend đang giới hạn yêu cầu, tự thử lại sau ${waitMs / 1000}s.`,
+          updatedAt: Date.now(),
+        });
+        await new Promise((resolve) => window.setTimeout(resolve, waitMs));
+        if (cancelledJobsRef.current.has(job.id)) throw err;
+      }
+    }
+  }
+
   function transcodeJob(job: CartJob, stream: ExtractStreamResponse) {
     return new Promise<void>((resolve) => {
-      const worker = new Worker(
-        new URL("./workers/transcode.worker.ts", import.meta.url),
-        { type: "module" },
-      );
+      const worker = createTranscoder();
       activeWorkersRef.current.set(job.id, worker);
       cancelResolversRef.current.set(job.id, resolve);
 
-      worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
+      worker.onmessage = (event: { data: WorkerMessage }) => {
         if (cancelledJobsRef.current.has(job.id)) {
           worker.terminate();
           resolve();
@@ -466,10 +622,10 @@ export default function App() {
           const blob = new Blob([message.buffer], { type: message.mimeType });
           const objectUrl = URL.createObjectURL(blob);
           const filename = safeFilename(
-            stream.title || job.video.title,
+            `${job.filePrefix ?? ""}${stream.title || job.video.title}`,
             message.extension,
           );
-          triggerBrowserDownload(objectUrl, filename);
+          if (!job.zipBatch) triggerBrowserDownload(objectUrl, filename);
           updateJob(job.id, {
             status: "done",
             stage: "Hoàn tất",
@@ -532,11 +688,11 @@ export default function App() {
       const extension =
         firstStream.ext ?? (job.choice.mediaType === "audio" ? "m4a" : "mp4");
       const filename = safeFilename(
-        `${stream.title || job.video.title} original`,
+        `${job.filePrefix ?? ""}${stream.title || job.video.title} original`,
         extension,
       );
       const objectUrl = URL.createObjectURL(blob);
-      triggerBrowserDownload(objectUrl, filename);
+      if (!job.zipBatch) triggerBrowserDownload(objectUrl, filename);
       updateJob(job.id, {
         status: "done",
         stage: "Đã tải file gốc",
@@ -581,6 +737,9 @@ export default function App() {
         updatedAt: Date.now(),
       });
       await downloadOriginalJob(job, stream);
+      updateJob(job.id, {
+        note: `Đã tải file gốc thay vì chuyển mã. Lý do: ${reason}`,
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : reason;
       updateJob(job.id, {
@@ -606,14 +765,11 @@ export default function App() {
 
     setWarmStatus("warming");
     setWarmDetail("Browser đang tải và compile FFmpeg.wasm.");
-    const worker = new Worker(
-      new URL("./workers/transcode.worker.ts", import.meta.url),
-      { type: "module" },
-    );
+    const worker = createTranscoder();
     preloadWorkerRef.current?.terminate();
     preloadWorkerRef.current = worker;
 
-    worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
+    worker.onmessage = (event: { data: WorkerMessage }) => {
       const message = event.data;
       if (message.type === "PROGRESS") {
         setWarmDetail(
@@ -660,6 +816,15 @@ export default function App() {
   }
 
   function clearFinishedJobs() {
+    const remaining = Object.fromEntries(
+      Object.entries(zipsRef.current).filter(([, zip]) => {
+        const keep = zip.status === "waiting" || zip.status === "building";
+        if (!keep && zip.url) URL.revokeObjectURL(zip.url);
+        return keep;
+      }),
+    );
+    zipsRef.current = remaining;
+    setZips(remaining);
     setJobs((current) => {
       current.forEach((job) => {
         if (
@@ -677,6 +842,53 @@ export default function App() {
           job.status !== "cancelled",
       );
     });
+  }
+
+  function updateZip(batchId: string, patch: Partial<ZipBatch>) {
+    const current = zipsRef.current[batchId];
+    if (patch.url && current?.url && current.url !== patch.url) {
+      URL.revokeObjectURL(current.url);
+    }
+    const next = {
+      ...zipsRef.current,
+      [batchId]: { ...(current ?? { title: "Playlist", status: "waiting" }), ...patch },
+    };
+    zipsRef.current = next;
+    setZips(next);
+  }
+
+  async function buildBatchZip(batchId: string) {
+    const zip = zipsRef.current[batchId];
+    if (!zip || zip.status === "building") return;
+    updateZip(batchId, { status: "building", error: undefined });
+    try {
+      const files = jobsRef.current.filter(
+        (job) => job.batchId === batchId && job.status === "done" && job.downloadUrl && job.filename,
+      );
+      if (files.length === 0) throw new Error("Chưa có file nào tải xong để nén.");
+      const entries = await Promise.all(
+        files.map(async (job) => ({
+          name: job.filename as string,
+          data: await (await fetch(job.downloadUrl as string)).blob(),
+        })),
+      );
+      const blob = await buildZip(entries);
+      const url = URL.createObjectURL(blob);
+      const filename = safeFilename(zip.title, "zip");
+      triggerBrowserDownload(url, filename);
+      updateZip(batchId, {
+        status: "ready",
+        url,
+        filename,
+        count: files.length,
+        size: blob.size,
+      });
+    } catch (err) {
+      updateZip(batchId, {
+        status: "error",
+        error: err instanceof Error ? err.message : "Không nén được playlist.",
+      });
+    }
   }
 
   async function runDiagnostics() {
@@ -719,341 +931,486 @@ export default function App() {
   }
 
   return (
-    <main className="min-h-screen bg-[#f7f9fc] text-[#111827]">
-      <header className="border-b border-[#e5e7eb] bg-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-4 sm:px-6 lg:px-8">
-          <div>
-            <div className="flex items-center gap-3">
-              <div className="h-12 w-12 overflow-hidden rounded border border-[#dbe5ef] bg-white shadow-sm">
-                <img
-                  src="/pb-logo.png"
-                  alt="PB Media Fetch"
-                  className="h-full w-full object-cover"
-                />
-              </div>
-              <div>
-                <p className="text-xs font-bold uppercase tracking-[0.18em] text-[#0f766e]">
-                  PB Media Fetch
-                </p>
-                <h1 className="text-xl font-black tracking-normal sm:text-2xl">
-                  MP3/MP4 Downloader
-                </h1>
-              </div>
-            </div>
+    <div className="min-h-screen bg-bg text-fg">
+      <header className="border-b border-line bg-card/80 backdrop-blur">
+        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between px-4">
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/pb-logo.png"
+              alt=""
+              className="h-7 w-7 rounded-md border border-line object-cover"
+            />
+            <span className="text-[15px] font-semibold">PB Media Fetch</span>
           </div>
-          <div className="hidden items-center gap-2 rounded border border-[#e5e7eb] bg-[#f9fafb] px-3 py-2 text-sm font-bold text-[#4b5563] sm:flex">
-            <Cpu className="h-4 w-4 text-[#0f766e]" />
-            {concurrency} worker tự động
-          </div>
+          <button
+            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+            className="icon-btn"
+            aria-label="Đổi giao diện sáng/tối"
+            title="Đổi giao diện sáng/tối"
+          >
+            {theme === "dark" ? (
+              <Sun className="h-4 w-4" />
+            ) : (
+              <Moon className="h-4 w-4" />
+            )}
+          </button>
         </div>
       </header>
 
-      <section className="mx-auto grid max-w-[1600px] gap-5 px-4 py-5 sm:px-6 lg:grid-cols-[300px_minmax(0,1fr)_380px] lg:px-8">
-        <aside className="space-y-4 lg:sticky lg:top-4 lg:self-start">
-          <section className="rounded border border-[#dbe5ef] bg-white p-4 shadow-sm sm:p-5">
-            <div className="mb-4">
-              <h2 className="text-base font-black text-[#172033]">
-                Tùy chọn tải
-              </h2>
-              <p className="mt-1 text-sm font-semibold text-[#64748b]">
-                Thiết lập trước khi thêm media vào giỏ.
-              </p>
-            </div>
-            <div className="grid gap-3">
-              <ToggleCard
-                checked={isAuto128k}
-                onChange={setIsAuto128k}
-                title="Tự động MP3 128kbps"
-                detail="Thêm bài vào hàng đợi MP3 mặc định."
+      <main className="mx-auto max-w-3xl space-y-8 px-4 py-10">
+        <div>
+          <h1 className="text-[28px] font-bold leading-tight sm:text-3xl">
+            Tải nhạc &amp; video YouTube
+          </h1>
+          <p className="mt-2 text-[15px] text-muted">
+            Dán link video, link playlist hoặc nhập từ khóa. File được chuyển
+            mã MP3/MP4 ngay trong trình duyệt của bạn.
+          </p>
+        </div>
+
+        <form onSubmit={handleSearch} className="card space-y-4 p-5">
+          <div className="space-y-1.5">
+            <label htmlFor="query" className="field-label">
+              Đường dẫn hoặc từ khóa
+            </label>
+            <input
+              id="query"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              className="field"
+              placeholder="https://www.youtube.com/playlist?list=..."
+              autoComplete="off"
+            />
+            <p className="text-xs text-muted">
+              {queryIsPlaylist
+                ? isAutoPlaylist
+                  ? zipPlaylist
+                    ? "Đã nhận diện playlist: sẽ trích xuất từng video, tải toàn bộ rồi nén thành 1 file ZIP."
+                    : "Đã nhận diện playlist: sẽ trích xuất từng video và tải toàn bộ."
+                  : "Đã nhận diện playlist: sẽ hiển thị danh sách video."
+                : "Hỗ trợ youtube.com, youtu.be, music.youtube.com và link playlist."}
+            </p>
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="format" className="field-label">
+              Định dạng
+            </label>
+            <PresetSelect
+              id="format"
+              value={defaultChoice}
+              manual={manualPick}
+              onChange={(choice) => {
+                setManualPick(false);
+                setDefaultChoice(choice);
+              }}
+              onManual={() => setManualPick(true)}
+            />
+          </div>
+
+          <details className="group rounded-md border border-line">
+            <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 text-sm font-medium">
+              Tùy chọn
+              <ChevronDown className="h-4 w-4 text-muted transition group-open:rotate-180" />
+            </summary>
+            <div className="space-y-3 border-t border-line px-3 py-3">
+              <Toggle
+                checked={isAutoPlaylist}
+                onChange={setIsAutoPlaylist}
+                title="Tự tải cả playlist"
+                detail="Dán link playlist là tự thêm mọi video vào hàng đợi và bắt đầu tải."
               />
-              <ToggleCard
+              <Toggle
+                checked={zipPlaylist}
+                onChange={setZipPlaylist}
+                title="Nén playlist thành 1 file ZIP"
+                detail="Tải xong cả playlist mới lưu một lần thành Tên playlist.zip, thay vì từng file."
+              />
+              <Toggle
                 checked={useOriginalFile}
                 onChange={setUseOriginalFile}
                 title="Tải file gốc"
-                detail="Bỏ qua FFmpeg để tải nhanh hơn."
+                detail="Bỏ qua FFmpeg, tải nhanh hơn nhưng giữ định dạng gốc (m4a/webm/mp4)."
+              />
+              <Toggle
+                checked={manualPick}
+                onChange={setManualPick}
+                title="Chọn chất lượng thủ công"
+                detail="Xem danh sách stream thật (bitrate, độ phân giải, dung lượng) trước khi thêm."
               />
             </div>
-          </section>
-          <StatusCard
-            icon={<Cpu className="h-5 w-5" />}
-            title={warmLabel(warmStatus)}
-            detail={warmDetail}
-            accent={
-              warmStatus === "ready"
-                ? "text-[#0f766e]"
-                : warmStatus === "error"
-                  ? "text-[#b91c1c]"
-                  : "text-[#2563eb]"
-            }
-          />
-          <DiagnosticsPanel
-            items={diagnostics}
-            isChecking={isCheckingDiagnostics}
-            onRun={() => void runDiagnostics()}
-          />
-        </aside>
+          </details>
 
-        <div className="min-w-0 space-y-5">
-          <section className="rounded border border-[#dbe5ef] bg-white p-4 shadow-sm sm:p-5">
-            <form onSubmit={handleSearch}>
-              <div className="grid gap-3 md:grid-cols-[1fr_auto]">
-                <label className="relative block">
-                  <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-[#64748b]" />
-                  <input
-                    value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                    className="h-14 w-full rounded border border-[#cbd8e6] bg-[#f8fafc] pl-12 pr-4 text-base font-semibold text-[#172033] outline-none transition placeholder:text-[#94a3b8] focus:border-[#2563eb] focus:bg-white focus:ring-4 focus:ring-[#2563eb]/10"
-                    placeholder="Nhập từ khóa hoặc dán URL YouTube"
-                  />
-                </label>
-                <button
-                  type="submit"
-                  disabled={isSearching}
-                  className="inline-flex h-14 items-center justify-center gap-2 rounded bg-[#2563eb] px-7 font-black text-white shadow-[0_12px_24px_rgba(37,99,235,0.24)] transition hover:bg-[#1d4ed8] disabled:cursor-not-allowed disabled:opacity-70"
-                >
-                  {isSearching ? (
-                    <Loader2 className="h-5 w-5 animate-spin" />
-                  ) : (
-                    <Search className="h-5 w-5" />
-                  )}
-                  Tìm kiếm
-                </button>
-              </div>
-            </form>
-          </section>
+          <button type="submit" disabled={isSearching} className="btn-primary w-full">
+            {isSearching ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : queryIsPlaylist ? (
+              <ListMusic className="h-4 w-4" />
+            ) : looksLikeUrl(query.trim()) ? (
+              <Download className="h-4 w-4" />
+            ) : (
+              <Search className="h-4 w-4" />
+            )}
+            {isSearching
+              ? queryIsPlaylist
+                ? "Đang trích xuất playlist..."
+                : "Đang xử lý..."
+              : queryIsPlaylist
+                ? isAutoPlaylist
+                  ? "Lấy playlist & tải"
+                  : "Lấy playlist"
+                : looksLikeUrl(query.trim())
+                  ? "Tải xuống"
+                  : "Tìm kiếm"}
+          </button>
 
-          {error && (
-            <div className="rounded border border-[#fecaca] bg-[#fff1f2] px-4 py-3 text-sm font-bold text-[#b91c1c]">
-              {error}
-            </div>
-          )}
+          <p className="text-xs leading-5 text-muted">
+            Xử lý tối đa {concurrency} file cùng lúc.{" "}
+            {zipPlaylist
+              ? "Playlist được lưu thành 1 file ZIP khi tải xong tất cả video."
+              : 'Lần đầu tải nhiều file, trình duyệt có thể hỏi quyền "tải xuống nhiều tệp", hãy chọn Cho phép.'}
+          </p>
+        </form>
 
-          <section>
-            <div className="mb-4 flex items-end justify-between gap-3">
-              <div>
-                <p className="text-sm font-black uppercase tracking-[0.12em] text-[#0f766e]">
-                  Kết quả
-                </p>
-                <h2 className="text-2xl font-black text-[#111827]">
-                  Danh sách media
-                </h2>
-              </div>
-              <p className="text-sm font-semibold text-[#64748b]">
-                {results.length
-                  ? `${results.length} kết quả`
-                  : "Chưa có kết quả"}
+        {error && (
+          <div className="rounded-md border border-danger/30 bg-danger/10 px-4 py-3 text-sm text-danger">
+            {error}
+          </div>
+        )}
+
+        {playlist ? (
+          <section className="card flex flex-col gap-4 p-4 sm:flex-row sm:items-center">
+            {playlist.thumbnail ? (
+              <img
+                src={playlist.thumbnail}
+                alt=""
+                className="aspect-video w-full rounded-md object-cover sm:w-36"
+              />
+            ) : null}
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-medium uppercase tracking-wide text-muted">
+                Playlist
+              </p>
+              <h2 className="mt-0.5 line-clamp-2 font-semibold">
+                {playlist.title}
+              </h2>
+              <p className="mt-1 text-sm text-muted">
+                {playlist.channel ? `${playlist.channel} · ` : ""}
+                {playlist.total} video
+                {playlist.skipped
+                  ? ` · bỏ qua ${playlist.skipped} video riêng tư/đã xóa`
+                  : ""}
               </p>
             </div>
-            <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
-              {results.length ? (
-                results.map((item) => (
-                  <article
-                    key={`${item.id}-${item.url}`}
-                    className="group relative min-h-[360px] overflow-hidden rounded border border-[#dbe5ef] bg-white shadow-sm transition hover:-translate-y-0.5 hover:shadow-card"
-                  >
-                    <div className="relative aspect-video overflow-hidden bg-[#dbe5ef]">
-                      {item.thumbnail ? (
-                        <img
-                          src={item.thumbnail}
-                          alt=""
-                          className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
-                        />
-                      ) : null}
-                      <div className="absolute left-3 top-3 rounded bg-black/70 px-2 py-1 text-xs font-black text-white backdrop-blur">
-                        {formatDuration(item.duration)}
-                      </div>
-                    </div>
-                    <div className="p-4 pb-20">
-                      <h3 className="line-clamp-2 min-h-[48px] text-base font-black leading-6 text-[#111827]">
-                        {item.title}
-                      </h3>
-                      <p className="mt-3 line-clamp-1 text-sm font-semibold text-[#64748b]">
-                        {item.channel ?? "Kênh không rõ"}
-                      </p>
-                    </div>
-                    <button
-                      onClick={() => void handleDownloadClick(item)}
-                      className="absolute bottom-4 right-4 inline-flex h-11 items-center gap-2 rounded bg-[#f97316] px-4 text-sm font-black text-white shadow-[0_12px_24px_rgba(249,115,22,0.25)] transition hover:bg-[#ea580c]"
-                    >
-                      <PlusCircle className="h-4 w-4" />
-                      Thêm
-                    </button>
-                  </article>
-                ))
-              ) : (
-                <div className="col-span-full rounded border border-dashed border-[#cbd5e1] bg-white px-5 py-14 text-center shadow-sm">
-                  <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded bg-[#eef4fb] text-[#2563eb]">
-                    <Search className="h-7 w-7" />
-                  </div>
-                  <p className="font-black text-[#172033]">
-                    Nhập từ khóa hoặc URL để bắt đầu
-                  </p>
-                  <p className="mt-2 text-sm text-[#64748b]">
-                    Kết quả sẽ hiển thị dạng card để bạn thêm vào giỏ tải.
-                  </p>
-                </div>
-              )}
+            <button
+              onClick={() => {
+                setError(null);
+                enqueuePlaylist(playlist, defaultChoice);
+              }}
+              className="btn-primary shrink-0"
+            >
+              <Download className="h-4 w-4" />
+              Tải toàn bộ ({playlist.total})
+            </button>
+          </section>
+        ) : null}
+
+        {results.length > 0 ? (
+          <section className="space-y-3">
+            <div className="flex items-baseline justify-between">
+              <h2 className="text-lg font-semibold">
+                {playlist ? "Video trong playlist" : "Kết quả"}
+              </h2>
+              <span className="text-sm text-muted">{results.length} video</span>
             </div>
-            {results.length > 0 ? (
-              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-                {canLoadMore ? (
+            <ul className="card divide-y divide-line">
+              {results.map((item, index) => (
+                <li
+                  key={`${item.id}-${item.url}`}
+                  className="flex items-center gap-3 p-3"
+                >
+                  {playlist ? (
+                    <span className="w-6 shrink-0 text-right text-xs tabular-nums text-muted">
+                      {index + 1}
+                    </span>
+                  ) : null}
+                  <div className="relative aspect-video w-28 shrink-0 overflow-hidden rounded bg-subtle">
+                    {item.thumbnail ? (
+                      <img
+                        src={item.thumbnail}
+                        alt=""
+                        loading="lazy"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : null}
+                    <span className="absolute bottom-1 right-1 rounded bg-black/75 px-1 text-[10px] font-medium text-white">
+                      {formatDuration(item.duration)}
+                    </span>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="line-clamp-2 text-sm font-medium leading-5">
+                      {item.title}
+                    </p>
+                    <p className="mt-0.5 line-clamp-1 text-xs text-muted">
+                      {item.channel ?? "Kênh không rõ"}
+                    </p>
+                  </div>
                   <button
-                    onClick={() => void handleLoadMore()}
-                    disabled={isLoadingMore}
-                    className="inline-flex h-12 items-center justify-center gap-2 rounded border border-[#cbd8e6] bg-white px-5 text-sm font-black text-[#172033] shadow-sm transition hover:border-[#2563eb] hover:bg-[#f8fafc] disabled:cursor-wait disabled:opacity-70"
+                    onClick={() => void handleDownloadClick(item)}
+                    className="btn-ghost shrink-0"
+                    aria-label={`Thêm ${item.title} vào hàng đợi`}
                   >
-                    {isLoadingMore ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <PlusCircle className="h-4 w-4 text-[#2563eb]" />
-                    )}
-                    Tải thêm
+                    <Plus className="h-4 w-4" />
+                    <span className="hidden sm:inline">Thêm</span>
                   </button>
-                ) : null}
-                <span className="text-sm font-bold text-[#64748b]">
-                  Đang hiển thị {results.length} kết quả
-                  {!looksLikeUrl(lastSearchQuery)
-                    ? ` / tối đa ${MAX_SEARCH_LIMIT}`
-                    : ""}
-                </span>
+                </li>
+              ))}
+            </ul>
+            {canLoadMore ? (
+              <div className="flex justify-center">
+                <button
+                  onClick={() => void handleLoadMore()}
+                  disabled={isLoadingMore}
+                  className="btn-outline"
+                >
+                  {isLoadingMore ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : null}
+                  Tải thêm kết quả
+                </button>
               </div>
             ) : null}
           </section>
-        </div>
+        ) : null}
 
-        <aside className="min-w-0 space-y-4 lg:sticky lg:top-4 lg:self-start">
-          <section className="rounded border border-[#dbe5ef] bg-white shadow-card">
-            <div className="space-y-3 p-4">
-              <div className="grid grid-cols-3 gap-2">
-                <MiniStat
-                  icon={<ShoppingCart className="h-4 w-4" />}
-                  label="Chờ"
-                  value={String(queueStats.queued)}
-                />
-                <MiniStat
-                  icon={<Activity className="h-4 w-4" />}
-                  label="Đang chạy"
-                  value={String(queueStats.running)}
-                />
-                <MiniStat
-                  icon={<CheckCircle2 className="h-4 w-4" />}
-                  label="Xong"
-                  value={String(queueStats.done)}
-                />
-              </div>
-              <div className="rounded bg-[#f8fafc] p-3">
-                <div className="mb-2 flex items-center justify-between text-xs font-black uppercase tracking-[0.12em] text-[#64748b]">
-                  <span>Tiến độ hàng đợi</span>
-                  <span>{completedPercent}%</span>
-                </div>
-                <progress
-                  className="range-progress h-2.5 w-full overflow-hidden rounded-full"
-                  value={completedPercent}
-                  max={100}
-                />
-              </div>
-              <div className="grid gap-2">
-                <button
-                  onClick={queueEnabled ? pauseQueue : startQueue}
-                  disabled={
-                    !queueEnabled &&
-                    !jobs.some((job) => job.status === "queued")
-                  }
-                  className="inline-flex h-12 items-center justify-center gap-2 rounded bg-[#0f766e] text-sm font-black text-white shadow-[0_12px_24px_rgba(15,118,110,0.24)] transition hover:bg-[#115e59] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {queueEnabled ? (
-                    <Pause className="h-4 w-4" />
-                  ) : (
-                    <Play className="h-4 w-4" />
-                  )}
-                  {queueEnabled ? "Tạm dừng sau job hiện tại" : "Bắt đầu xử lý"}
-                </button>
-                <button
-                  onClick={clearFinishedJobs}
-                  className="inline-flex h-10 items-center justify-center gap-2 rounded border border-[#fecaca] bg-[#fff7f7] text-sm font-black text-[#b91c1c] transition hover:bg-[#fff1f2]"
-                >
-                  <Trash2 className="h-4 w-4" />
-                  Xóa job xong/lỗi
-                </button>
-              </div>
-              <div className="rounded bg-[#f8fafc] px-3 py-2 text-xs font-semibold leading-5 text-[#64748b]">
-                <span className="font-black text-[#172033]">Worker:</span>{" "}
-                {concurrency} worker tự động
-              </div>
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold">Hàng đợi</h2>
+              <p className="text-sm text-muted">
+                {jobs.length === 0
+                  ? "Chưa có file nào."
+                  : `${queueStats.running} đang chạy · ${queueStats.queued} chờ · ${queueStats.done}/${jobs.length} xong`}
+              </p>
             </div>
-          </section>
-          <section className="max-h-[calc(100vh-390px)] min-h-[260px] space-y-3 overflow-y-auto pr-1">
-            {jobs.length === 0 ? (
-              <div className="rounded border border-dashed border-[#cbd5e1] bg-white p-5 text-center text-sm font-semibold text-[#64748b]">
-                Chưa có bài nào trong giỏ.
-              </div>
-            ) : (
-              jobs.map((job) => (
-                <JobRow
-                  key={job.id}
-                  job={job}
-                  onRemove={() => removeJob(job.id)}
-                  onRetry={() => retryJob(job.id)}
-                  onCancel={() => cancelJob(job.id)}
-                />
-              ))
-            )}
-          </section>
-        </aside>
-      </section>
+            <div className="flex gap-2">
+              <button
+                onClick={clearFinishedJobs}
+                disabled={jobs.length === queueStats.queued + queueStats.running}
+                className="btn-outline"
+              >
+                <Trash2 className="h-4 w-4" />
+                Dọn
+              </button>
+              <button
+                onClick={queueEnabled ? pauseQueue : startQueue}
+                disabled={
+                  !queueEnabled && !jobs.some((job) => job.status === "queued")
+                }
+                className="btn-primary"
+              >
+                {queueEnabled ? (
+                  <Pause className="h-4 w-4" />
+                ) : (
+                  <Play className="h-4 w-4" />
+                )}
+                {queueEnabled ? "Tạm dừng" : "Bắt đầu"}
+              </button>
+            </div>
+          </div>
+          {Object.keys(zips).length > 0 ? (
+            <ul className="card divide-y divide-line">
+              {Object.entries(zips).map(([batchId, zip]) => {
+                const batchJobs = jobs.filter((job) => job.batchId === batchId);
+                const done = batchJobs.filter((job) => job.status === "done").length;
+                const failed = batchJobs.filter((job) => job.status === "error").length;
+                const cancelled = batchJobs.filter((job) => job.status === "cancelled").length;
+                const total = batchJobs.length - cancelled;
+                const skipped = [
+                  failed ? `${failed} lỗi` : "",
+                  cancelled ? `${cancelled} đã hủy` : "",
+                ].filter(Boolean).join(" · ");
+                return (
+                  <li key={batchId} className="flex items-center gap-3 p-3">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-subtle text-muted">
+                      {zip.status === "building" ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Archive className="h-4 w-4" />
+                      )}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="line-clamp-1 text-sm font-medium">
+                        {zip.title}.zip
+                      </p>
+                      <p className="text-xs text-muted">
+                        {zip.status === "waiting"
+                          ? `Đã xong ${done}/${total} file${skipped ? ` · ${skipped}` : ""} · sẽ nén khi xong`
+                          : zip.status === "building"
+                            ? "Đang nén..."
+                            : zip.status === "ready"
+                              ? `${zip.count} file · ${formatBytes(zip.size)}${skipped ? ` · không gồm ${skipped}` : ""}`
+                              : zip.error}
+                      </p>
+                    </div>
+                    {zip.status === "ready" && zip.url ? (
+                      <a href={zip.url} download={zip.filename} className="btn-outline">
+                        <FileDown className="h-4 w-4" />
+                        Lưu ZIP
+                      </a>
+                    ) : null}
+                    {(zip.status === "ready" || zip.status === "error") &&
+                    done > 0 &&
+                    done !== zip.count ? (
+                      <button
+                        onClick={() => void buildBatchZip(batchId)}
+                        className="btn-outline"
+                      >
+                        <RefreshCcw className="h-4 w-4" />
+                        Nén lại
+                      </button>
+                    ) : null}
+                    {zip.status === "waiting" && done > 0 ? (
+                      <button
+                        onClick={() => void buildBatchZip(batchId)}
+                        className="btn-ghost"
+                        title="Nén ngay những file đã xong"
+                      >
+                        Nén ngay
+                      </button>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+          {jobs.length > 0 ? (
+            <>
+              <Bar value={completedPercent} />
+              <ul className="card max-h-[560px] divide-y divide-line overflow-y-auto">
+                {jobs.map((job) => (
+                  <JobRow
+                    key={job.id}
+                    job={job}
+                    onRemove={() => removeJob(job.id)}
+                    onRetry={() => retryJob(job.id)}
+                    onCancel={() => cancelJob(job.id)}
+                  />
+                ))}
+              </ul>
+            </>
+          ) : null}
+        </section>
 
-      {activeVideo && !isAuto128k && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/40 px-4">
-          <div className="w-full max-w-lg rounded border border-[#e5e7eb] bg-white shadow-2xl">
-            <div className="flex items-start justify-between border-b border-[#e5e7eb] p-5">
-              <div>
-                <h2 className="text-lg font-black">Chọn chất lượng</h2>
-                <p className="mt-1 line-clamp-1 text-sm font-semibold text-[#6b7280]">
+        <details className="group card">
+          <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3">
+            <span className="flex items-center gap-2 text-sm font-medium">
+              <span
+                className={`h-2 w-2 rounded-full ${warmStatus === "ready" ? "bg-ok" : warmStatus === "error" ? "bg-danger" : "bg-warn"}`}
+              />
+              Hệ thống · {warmLabel(warmStatus)}
+            </span>
+            <ChevronDown className="h-4 w-4 text-muted transition group-open:rotate-180" />
+          </summary>
+          <div className="space-y-3 border-t border-line px-4 py-3">
+            <p className="text-sm text-muted">{warmDetail}</p>
+            <ul className="divide-y divide-line rounded-md border border-line">
+              {diagnostics.map((item) => (
+                <li
+                  key={item.id}
+                  className="flex items-start justify-between gap-3 px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium">{item.label}</p>
+                    <p className="break-all text-xs text-muted">{item.detail}</p>
+                  </div>
+                  <span className={`badge ${diagnosticClass(item.status)}`}>
+                    {diagnosticLabel(item.status)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <button
+              onClick={() => void runDiagnostics()}
+              disabled={isCheckingDiagnostics}
+              className="btn-outline"
+            >
+              {isCheckingDiagnostics ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <RefreshCcw className="h-4 w-4" />
+              )}
+              Kiểm tra hệ thống
+            </button>
+          </div>
+        </details>
+      </main>
+
+      <footer className="pb-10 text-center text-xs text-muted">
+        Chỉ tải nội dung bạn có quyền sử dụng.
+      </footer>
+
+      {activeVideo && manualPick && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/40 px-4"
+          onClick={() => setActiveVideo(null)}
+        >
+          <div
+            className="card w-full max-w-lg shadow-xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-line p-4">
+              <div className="min-w-0">
+                <h2 className="font-semibold">Chọn chất lượng</h2>
+                <p className="mt-0.5 line-clamp-1 text-sm text-muted">
                   {activeVideo.title}
                 </p>
               </div>
               <button
                 onClick={() => setActiveVideo(null)}
-                className="rounded p-2 text-[#6b7280] hover:bg-[#f3f4f6]"
+                className="icon-btn"
                 aria-label="Đóng"
               >
-                <X className="h-5 w-5" />
+                <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="p-5">
-              <div className="grid grid-cols-2 gap-2 rounded bg-[#f3f4f6] p-1">
-                <button
-                  onClick={() => {
-                    setActiveTab("audio");
-                    const bestAudio = metadata?.audio_formats[0];
-                    setSelectedChoice(
-                      bestAudio ? audioFormatChoice(bestAudio) : audioChoices[2],
-                    );
-                  }}
-                  className={`inline-flex items-center justify-center gap-2 rounded px-4 py-3 font-black ${activeTab === "audio" ? "bg-white text-[#0f766e] shadow-sm" : "text-[#6b7280]"}`}
-                >
-                  <Music2 className="h-4 w-4" />
-                  Audio
-                </button>
-                <button
-                  onClick={() => {
-                    setActiveTab("video");
-                    const bestVideo = metadata?.video_formats[0];
-                    setSelectedChoice(
-                      bestVideo ? videoFormatChoice(bestVideo) : videoChoices[1],
-                    );
-                  }}
-                  className={`inline-flex items-center justify-center gap-2 rounded px-4 py-3 font-black ${activeTab === "video" ? "bg-white text-[#2563eb] shadow-sm" : "text-[#6b7280]"}`}
-                >
-                  <Video className="h-4 w-4" />
-                  Video
-                </button>
+            <div className="space-y-4 p-4">
+              <div className="grid grid-cols-2 gap-1 rounded-md bg-subtle p-1">
+                {(["audio", "video"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    onClick={() => {
+                      setActiveTab(tab);
+                      const best =
+                        tab === "audio"
+                          ? metadata?.audio_formats[0]
+                          : metadata?.video_formats[0];
+                      setSelectedChoice(
+                        best
+                          ? tab === "audio"
+                            ? audioFormatChoice(best)
+                            : videoFormatChoice(best)
+                          : tab === "audio"
+                            ? audioChoices[2]
+                            : videoChoices[1],
+                      );
+                    }}
+                    className={`inline-flex h-8 items-center justify-center gap-2 rounded text-sm font-medium transition ${activeTab === tab ? "bg-card shadow-sm" : "text-muted hover:text-fg"}`}
+                  >
+                    {tab === "audio" ? (
+                      <Music2 className="h-4 w-4" />
+                    ) : (
+                      <Video className="h-4 w-4" />
+                    )}
+                    {tab === "audio" ? "Audio" : "Video"}
+                  </button>
+                ))}
               </div>
 
-              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {availableChoices.map(
-                  (choice) => {
+              {metadata ? (
+                <div className="grid max-h-72 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2">
+                  {availableChoices.map((choice) => {
                     const label =
                       choice.label ??
                       (choice.mediaType === "audio"
@@ -1068,45 +1425,104 @@ export default function App() {
                       <button
                         key={`${choice.mediaType}-${choice.formatId ?? label}`}
                         onClick={() => setSelectedChoice(choice)}
-                        className={`rounded border px-3 py-3 text-left font-black ${selected ? "border-[#2563eb] bg-[#eff6ff] text-[#1d4ed8]" : "border-[#d1d5db] bg-white text-[#374151] hover:bg-[#f9fafb]"}`}
+                        className={`rounded-md border px-3 py-2 text-left transition ${selected ? "border-fg bg-subtle" : "border-line hover:bg-subtle"}`}
                       >
-                        <span className="block">{label}</span>
-                        <span className="mt-1 block text-xs font-bold text-[#64748b]">
+                        <span className="block text-sm font-medium">{label}</span>
+                        <span className="mt-0.5 block text-xs text-muted">
                           {choice.formatId
-                            ? `${formatBytes(choice.filesize)} · ${choice.hasAudio ? "có audio" : "không audio"} · ${choice.hasVideo ? "có video" : "không video"}`
+                            ? `${formatBytes(choice.filesize)}${choice.hasAudio ? "" : " · không audio"}`
                             : "Preset tự động"}
                         </span>
                       </button>
                     );
-                  },
-                )}
-              </div>
+                  })}
+                </div>
+              ) : (
+                <p className="flex items-center gap-2 text-sm text-muted">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Đang đọc danh sách định dạng...
+                </p>
+              )}
+              {metadata ? (
+                <p className="text-xs text-muted">{supportedSummary}</p>
+              ) : null}
 
-              <div className="mt-4 rounded bg-[#f9fafb] px-3 py-2 text-sm font-semibold text-[#6b7280]">
-                {metadata
-                  ? supportedSummary
-                  : "Đang đọc supported_formats từ backend..."}
-              </div>
               <button
                 disabled={!metadata}
                 onClick={() => {
                   addJob(activeVideo, selectedChoice, useOriginalFile);
                   setActiveVideo(null);
+                  startQueue();
                 }}
-                className="mt-5 inline-flex h-12 w-full items-center justify-center gap-2 rounded bg-[#0f766e] font-black text-white transition hover:bg-[#115e59] disabled:cursor-wait disabled:opacity-60"
+                className="btn-primary w-full"
               >
-                <ShoppingCart className="h-5 w-5" />
-                Thêm vào hàng đợi
+                <Download className="h-4 w-4" />
+                Thêm & tải
               </button>
             </div>
           </div>
         </div>
       )}
-    </main>
+    </div>
   );
 }
 
-function ToggleCard({
+const MANUAL_VALUE = "manual";
+
+function PresetSelect({
+  id,
+  value,
+  manual,
+  onChange,
+  onManual,
+}: {
+  id?: string;
+  value: DownloadChoice;
+  manual?: boolean;
+  onChange: (choice: DownloadChoice) => void;
+  onManual?: () => void;
+}) {
+  return (
+    <div className="relative">
+      <select
+        id={id}
+        value={manual ? MANUAL_VALUE : presetKey(value)}
+        onChange={(event) => {
+          if (event.target.value === MANUAL_VALUE) {
+            onManual?.();
+            return;
+          }
+          const next = presetChoices.find(
+            (choice) => presetKey(choice) === event.target.value,
+          );
+          if (next) onChange(next);
+        }}
+        className="field appearance-none pr-9"
+      >
+        <optgroup label="Âm thanh">
+          {audioChoices.map((choice) => (
+            <option key={presetKey(choice)} value={presetKey(choice)}>
+              {choiceLabel(choice)}
+            </option>
+          ))}
+        </optgroup>
+        <optgroup label="Video">
+          {videoChoices.map((choice) => (
+            <option key={presetKey(choice)} value={presetKey(choice)}>
+              {choiceLabel(choice)}
+            </option>
+          ))}
+        </optgroup>
+        {onManual ? (
+          <option value={MANUAL_VALUE}>Chọn thủ công từng video...</option>
+        ) : null}
+      </select>
+      <ChevronDown className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
+    </div>
+  );
+}
+
+function Toggle({
   checked,
   onChange,
   title,
@@ -1118,128 +1534,32 @@ function ToggleCard({
   detail: string;
 }) {
   return (
-    <label
-      className={`flex cursor-pointer items-center justify-between gap-4 rounded border p-4 transition ${checked ? "border-[#b7d8d3] bg-[#f2fbf9]" : "border-[#e5e7eb] bg-[#f9fafb]"}`}
-    >
-      <div className="min-w-0">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="font-black">{title}</div>
-          <span
-            className={`rounded px-2 py-0.5 text-xs font-black ${checked ? "bg-[#ccfbf1] text-[#0f766e]" : "bg-[#e5e7eb] text-[#4b5563]"}`}
-          >
-            {checked ? "Bật" : "Tắt"}
-          </span>
-        </div>
-        <div className="mt-1 text-sm font-semibold leading-5 text-[#6b7280]">
+    <label className="flex cursor-pointer items-start justify-between gap-4">
+      <span className="min-w-0">
+        <span className="block text-sm font-medium">{title}</span>
+        <span className="mt-0.5 block text-xs leading-5 text-muted">
           {detail}
-        </div>
-      </div>
+        </span>
+      </span>
       <input
         type="checkbox"
+        role="switch"
         checked={checked}
         onChange={(event) => onChange(event.target.checked)}
-        className="peer sr-only"
+        className="switch mt-0.5"
       />
-      <span className="relative h-7 w-12 shrink-0 rounded-full bg-[#d1d5db] ring-1 ring-inset ring-[#cbd5e1] transition peer-checked:bg-[#0f766e] peer-checked:ring-[#0f766e] after:absolute after:left-1 after:top-1 after:h-5 after:w-5 after:rounded-full after:bg-white after:shadow-sm after:transition peer-checked:after:translate-x-5" />
     </label>
   );
 }
 
-function MiniStat({
-  icon,
-  label,
-  value,
-}: {
-  icon: ReactNode;
-  label: string;
-  value: string;
-}) {
+function Bar({ value }: { value: number }) {
   return (
-    <div className="rounded bg-[#f8fafc] p-3">
-      <div className="mb-2 text-[#2563eb]">{icon}</div>
-      <div className="text-lg font-black text-[#111827]">{value}</div>
-      <div className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#64748b]">
-        {label}
-      </div>
+    <div className="h-1.5 w-full overflow-hidden rounded-full bg-subtle">
+      <div
+        className="h-full rounded-full bg-accent transition-[width] duration-300"
+        style={{ width: `${clampProgress(value)}%` }}
+      />
     </div>
-  );
-}
-
-function StatusCard({
-  icon,
-  title,
-  detail,
-  accent,
-}: {
-  icon: ReactNode;
-  title: string;
-  detail: string;
-  accent: string;
-}) {
-  return (
-    <div className="rounded border border-[#e5e7eb] bg-white p-4 shadow-sm">
-      <div className={`mb-2 inline-flex ${accent}`}>{icon}</div>
-      <div className="font-black">{title}</div>
-      <div className="mt-1 line-clamp-2 text-sm font-semibold text-[#6b7280]">
-        {detail}
-      </div>
-    </div>
-  );
-}
-
-function DiagnosticsPanel({
-  items,
-  isChecking,
-  onRun,
-}: {
-  items: DiagnosticItem[];
-  isChecking: boolean;
-  onRun: () => void;
-}) {
-  return (
-    <section className="rounded border border-[#dbe5ef] bg-white p-4 shadow-sm">
-      <div className="mb-4 flex items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-black text-[#172033]">Diagnostics</h2>
-          <p className="mt-1 text-sm font-semibold text-[#64748b]">
-            Kiểm tra runtime trước khi tải.
-          </p>
-        </div>
-        <button
-          onClick={onRun}
-          disabled={isChecking}
-          className="inline-flex h-9 w-9 items-center justify-center rounded border border-[#dbe5ef] text-[#2563eb] hover:bg-[#eff6ff] disabled:cursor-wait disabled:opacity-60"
-          aria-label="Chạy diagnostics"
-          title="Chạy diagnostics"
-        >
-          <RefreshCcw
-            className={`h-4 w-4 ${isChecking ? "animate-spin" : ""}`}
-          />
-        </button>
-      </div>
-      <div className="grid gap-2">
-        {items.map((item) => (
-          <div
-            key={item.id}
-            className="rounded border border-[#e5e7eb] bg-[#f8fafc] px-3 py-2"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-black text-[#172033]">
-                {item.label}
-              </span>
-              <span
-                className={`rounded px-2 py-0.5 text-[11px] font-black uppercase ${diagnosticClass(item.status)}`}
-              >
-                {diagnosticLabel(item.status)}
-              </span>
-            </div>
-            <p className="mt-1 line-clamp-2 text-xs font-semibold leading-5 text-[#64748b]">
-              {item.detail}
-            </p>
-          </div>
-        ))}
-      </div>
-    </section>
   );
 }
 
@@ -1255,103 +1575,107 @@ function JobRow({
   onCancel: () => void;
 }) {
   const timing = getProgressTiming(job);
-  const canRemove =
+  const finished =
     job.status === "done" ||
     job.status === "error" ||
     job.status === "cancelled";
-  const canCancel =
-    job.status === "queued" ||
+  const active =
     job.status === "preparing" ||
     job.status === "processing" ||
     job.status === "fallback";
+  const canCancel = job.status === "queued" || active;
   const canRetry = job.status === "error" || job.status === "cancelled";
   const FormatIcon = job.choice.mediaType === "audio" ? Music2 : Video;
 
   return (
-    <div className="grid gap-3 rounded border border-[#e5e7eb] bg-white p-3 md:grid-cols-[minmax(0,1fr)_220px] md:items-center">
-      <div className="min-w-0">
-        <div className="mb-2 flex flex-wrap items-center gap-2">
-          <span
-            className={`rounded px-2 py-1 text-xs font-black ${statusClass(job.status)}`}
-          >
-            {statusLabel(job.status)}
-          </span>
-          <span className="inline-flex items-center gap-1 rounded bg-[#f3f4f6] px-2 py-1 text-xs font-black text-[#4b5563]">
-            <FormatIcon className="h-3.5 w-3.5" />
-            {jobChoiceLabel(job)}
-          </span>
+    <li className="space-y-2 p-3">
+      <div className="flex items-start gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="line-clamp-1 text-sm font-medium">
+            {job.filePrefix ? (
+              <span className="tabular-nums text-muted">{job.filePrefix}</span>
+            ) : null}
+            {job.video.title}
+          </p>
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
+            <span className={`badge ${statusClass(job.status)}`}>
+              {statusLabel(job.status)}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <FormatIcon className="h-3 w-3" />
+              {jobChoiceLabel(job)}
+            </span>
+            {job.playlistTitle ? (
+              <span className="line-clamp-1 max-w-[16rem]">
+                · {job.playlistTitle}
+              </span>
+            ) : null}
+          </div>
         </div>
-        <h3 className="line-clamp-1 font-black">{job.video.title}</h3>
-        <p className="mt-1 line-clamp-1 text-sm font-semibold text-[#6b7280]">
-          {job.stage} - {job.detail}
-        </p>
-      </div>
-
-      <div>
-        <div className="mb-2 flex items-center justify-between text-xs font-black text-[#6b7280]">
-          <span>{phaseLabel(job.phase)}</span>
-          <span>{job.progress}%</span>
-        </div>
-        <progress
-          className="range-progress h-2.5 w-full overflow-hidden rounded-full"
-          value={job.progress}
-          max={100}
-        />
-        <div className="mt-2 flex items-center justify-between gap-2 text-xs font-bold text-[#6b7280]">
-          <span className="inline-flex items-center gap-1">
-            <Clock3 className="h-3.5 w-3.5" />
-            {timing.elapsed}
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <Activity className="h-3.5 w-3.5" />
-            {timing.eta}
-          </span>
-        </div>
-        <div className="mt-2 flex gap-2">
+        <div className="flex shrink-0 items-center gap-1">
           {job.downloadUrl && job.filename ? (
             <a
               href={job.downloadUrl}
               download={job.filename}
-              className="inline-flex h-9 flex-1 items-center justify-center gap-2 rounded bg-[#2563eb] text-sm font-black text-white"
+              className="icon-btn"
+              title="Lưu file"
+              aria-label="Lưu file"
             >
               <FileDown className="h-4 w-4" />
-              Tải file
             </a>
           ) : null}
           {canRetry ? (
             <button
               onClick={onRetry}
-              className="inline-flex h-9 flex-1 items-center justify-center gap-2 rounded border border-[#bfdbfe] bg-[#eff6ff] text-sm font-black text-[#1d4ed8] hover:bg-[#dbeafe]"
+              className="icon-btn"
+              title="Thử lại"
+              aria-label="Thử lại"
             >
               <RefreshCcw className="h-4 w-4" />
-              Thử lại
             </button>
           ) : null}
           {canCancel ? (
             <button
               onClick={onCancel}
-              className="inline-flex h-9 flex-1 items-center justify-center gap-2 rounded border border-[#fed7aa] bg-[#fff7ed] text-sm font-black text-[#c2410c] hover:bg-[#ffedd5]"
+              className="icon-btn"
+              title="Hủy"
+              aria-label="Hủy"
             >
               <X className="h-4 w-4" />
-              Hủy
             </button>
           ) : null}
-          <button
-            onClick={onRemove}
-            disabled={!canRemove}
-            className="inline-flex h-9 w-10 items-center justify-center rounded border border-[#e5e7eb] text-[#6b7280] hover:bg-[#f9fafb] disabled:cursor-not-allowed disabled:opacity-40"
-            aria-label="Xóa job"
-          >
-            <Trash2 className="h-4 w-4" />
-          </button>
+          {finished ? (
+            <button
+              onClick={onRemove}
+              className="icon-btn"
+              title="Xóa khỏi danh sách"
+              aria-label="Xóa khỏi danh sách"
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+          ) : null}
         </div>
       </div>
-      {job.error ? (
-        <div className="rounded bg-[#fff1f2] px-3 py-2 text-sm font-bold text-[#b91c1c] md:col-span-2">
-          {job.error}
+      {active ? (
+        <div className="space-y-1">
+          <Bar value={job.progress} />
+          <div className="flex justify-between gap-3 text-xs text-muted">
+            <span className="line-clamp-1">
+              {job.stage} · {phaseLabel(job.phase)}
+            </span>
+            <span className="shrink-0 tabular-nums">
+              {job.progress}% · còn {timing.eta}
+            </span>
+          </div>
         </div>
       ) : null}
-    </div>
+      {job.status === "error" && job.error ? (
+        <p className="text-xs text-danger">{job.error}</p>
+      ) : null}
+      {job.status === "done" && job.note ? (
+        <p className="text-xs text-muted">{job.note}</p>
+      ) : null}
+    </li>
   );
 }
 
@@ -1361,21 +1685,38 @@ async function fetchStreamBlob(
   signal?: AbortSignal,
 ): Promise<Blob> {
   const proxied = `${CORS_PROXY_URL.replace(/\/$/, "")}/?url=${encodeURIComponent(streamUrl)}`;
-  const timeout = AbortSignal.timeout(STREAM_TIMEOUT_MS);
-  const response = await fetch(proxied, {
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
-  if (!response.ok)
-    throw new Error(
-      `Không tải được stream: ${response.status}. Direct URL có thể đã hết hạn, hãy bấm thử lại.`,
-    );
-  return readResponseBlobWithProgress(response, onProgress, signal);
+  // Idle timeout (reset on every chunk) so long or slow downloads are not cut off.
+  const idle = new AbortController();
+  let idleTimer = window.setTimeout(() => idle.abort(), STREAM_IDLE_TIMEOUT_MS);
+  const resetIdle = () => {
+    window.clearTimeout(idleTimer);
+    idleTimer = window.setTimeout(() => idle.abort(), STREAM_IDLE_TIMEOUT_MS);
+  };
+  try {
+    const response = await fetch(proxied, {
+      signal: signal ? AbortSignal.any([signal, idle.signal]) : idle.signal,
+    });
+    if (!response.ok)
+      throw new Error(
+        `Không tải được stream: ${response.status}. Direct URL có thể đã hết hạn, hãy bấm thử lại.`,
+      );
+    return await readResponseBlobWithProgress(response, onProgress, resetIdle);
+  } catch (error) {
+    if (idle.signal.aborted && !signal?.aborted) {
+      throw new Error(
+        `Stream không nhận thêm dữ liệu trong ${STREAM_IDLE_TIMEOUT_MS / 1000} giây. Hãy bấm thử lại.`,
+      );
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(idleTimer);
+  }
 }
 
 async function readResponseBlobWithProgress(
   response: Response,
   onProgress: (progress: number) => void,
-  signal?: AbortSignal,
+  onChunk: () => void,
 ): Promise<Blob> {
   if (!response.body) return response.blob();
 
@@ -1385,10 +1726,10 @@ async function readResponseBlobWithProgress(
   let received = 0;
 
   while (true) {
-    if (signal?.aborted) throw new DOMException("Đã hủy tải xuống", "AbortError");
     const { done, value } = await reader.read();
     if (done) break;
     if (!value) continue;
+    onChunk();
     chunks.push(value);
     received += value.byteLength;
     if (total > 0) onProgress(Math.round((received / total) * 100));
@@ -1476,13 +1817,13 @@ function statusLabel(status: JobStatus) {
 
 function statusClass(status: JobStatus) {
   const classes: Record<JobStatus, string> = {
-    queued: "bg-[#f3f4f6] text-[#4b5563]",
-    preparing: "bg-[#fef3c7] text-[#92400e]",
-    processing: "bg-[#dbeafe] text-[#1d4ed8]",
-    fallback: "bg-[#ffedd5] text-[#c2410c]",
-    done: "bg-[#ccfbf1] text-[#0f766e]",
-    cancelled: "bg-[#f3f4f6] text-[#64748b]",
-    error: "bg-[#ffe4e6] text-[#be123c]",
+    queued: "bg-subtle text-muted",
+    preparing: "bg-warn/15 text-warn",
+    processing: "bg-accent/15 text-accent",
+    fallback: "bg-warn/15 text-warn",
+    done: "bg-ok/15 text-ok",
+    cancelled: "bg-subtle text-muted",
+    error: "bg-danger/15 text-danger",
   };
   return classes[status];
 }
@@ -1509,10 +1850,10 @@ function diagnosticLabel(status: DiagnosticItem["status"]) {
 
 function diagnosticClass(status: DiagnosticItem["status"]) {
   const classes: Record<DiagnosticItem["status"], string> = {
-    checking: "bg-[#dbeafe] text-[#1d4ed8]",
-    ok: "bg-[#ccfbf1] text-[#0f766e]",
-    warning: "bg-[#fef3c7] text-[#92400e]",
-    error: "bg-[#ffe4e6] text-[#be123c]",
+    checking: "bg-accent/15 text-accent",
+    ok: "bg-ok/15 text-ok",
+    warning: "bg-warn/15 text-warn",
+    error: "bg-danger/15 text-danger",
   };
   return classes[status];
 }
@@ -1676,6 +2017,26 @@ function detectRecommendedWorkers() {
   if (cores >= 12 && memory >= 12) return 3;
   if (cores >= 8 && memory >= 8) return 2;
   return 1;
+}
+
+function makeJob(
+  video: SearchItem,
+  choice: DownloadChoice,
+  useOriginal: boolean,
+  extra: Pick<CartJob, "filePrefix" | "playlistTitle" | "batchId" | "zipBatch"> = {},
+): CartJob {
+  return {
+    id: `${video.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    video,
+    choice,
+    useOriginal,
+    ...extra,
+    status: "queued",
+    stage: "Đang chờ",
+    detail: "Đã thêm vào hàng đợi. Bấm Bắt đầu để xử lý.",
+    phase: "metadata",
+    progress: 0,
+  };
 }
 
 function looksLikeUrl(value: string) {

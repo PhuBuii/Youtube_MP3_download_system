@@ -7,6 +7,17 @@ export type SearchItem = {
   channel?: string | null;
 };
 
+export type PlaylistInfo = {
+  id: string;
+  url: string;
+  title: string;
+  channel?: string | null;
+  thumbnail?: string | null;
+  total: number;
+  skipped: number;
+  entries: SearchItem[];
+};
+
 export type FormatItem = {
   format_id: string;
   label: string;

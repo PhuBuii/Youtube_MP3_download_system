@@ -1,13 +1,16 @@
 import asyncio
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from yt_dlp import YoutubeDL
 
 from app.config import Settings
-from app.schemas import DebugFormatItem, FormatItem, MetadataResponse, SearchItem, StreamPart
+from app.schemas import DebugFormatItem, FormatItem, MetadataResponse, PlaylistResponse, SearchItem, StreamPart
 
 
 YOUTUBE_WATCH_URL = "https://www.youtube.com/watch?v="
+YOUTUBE_PLAYLIST_URL = "https://www.youtube.com/playlist?list="
+UNAVAILABLE_TITLES = {"[private video]", "[deleted video]", "[unavailable video]"}
 
 
 class YoutubeService:
@@ -24,12 +27,10 @@ class YoutubeService:
             "ignore_no_formats_error": True,
             "socket_timeout": self.settings.ytdlp_socket_timeout,
             "retries": 2,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": self.settings.player_clients,
-                }
-            },
+            "extractor_args": {},
         }
+        if self.settings.player_clients:
+            opts["extractor_args"]["youtube"] = {"player_client": self.settings.player_clients}
 
         if self.settings.ytdlp_pot_provider.lower() == "bgutil":
             opts["extractor_args"]["youtubepot-bgutilhttp"] = {
@@ -51,6 +52,52 @@ class YoutubeService:
         info = await asyncio.to_thread(run)
         entries = info.get("entries") or [info]
         return [self._search_item(entry) for entry in entries[:safe_limit] if entry]
+
+    async def playlist(self, url: str, limit: int | None = None) -> PlaylistResponse:
+        list_id = extract_playlist_id(url)
+        if not list_id:
+            raise ValueError("URL không chứa playlist (thiếu tham số list=).")
+
+        max_items = max(1, min(limit or self.settings.playlist_max_items, self.settings.playlist_max_items))
+        # Mix/radio playlists (RD...) only resolve through a watch URL; regular ones via /playlist.
+        target = url if list_id.startswith("RD") else f"{YOUTUBE_PLAYLIST_URL}{list_id}"
+
+        def run() -> dict[str, Any]:
+            opts = self._base_opts()
+            opts["noplaylist"] = False
+            opts["extract_flat"] = "in_playlist"
+            opts["playlistend"] = max_items
+            with YoutubeDL(opts) as ydl:
+                return ydl.extract_info(target, download=False)
+
+        info = await asyncio.to_thread(run)
+        raw_entries = [entry for entry in (info.get("entries") or []) if entry]
+        entries: list[SearchItem] = []
+        seen: set[str] = set()
+        for entry in raw_entries:
+            title = (entry.get("title") or "").strip().lower()
+            video_id = entry.get("id")
+            if not video_id or title in UNAVAILABLE_TITLES or video_id in seen:
+                continue
+            seen.add(video_id)
+            item = self._search_item(entry)
+            # Flat entries may carry playlist-scoped URLs; normalise to a plain watch URL.
+            item.url = f"{YOUTUBE_WATCH_URL}{video_id}"
+            entries.append(item)
+
+        if not entries:
+            raise ValueError("Playlist trống hoặc toàn bộ video đều riêng tư/đã bị xóa.")
+
+        return PlaylistResponse(
+            id=info.get("id") or list_id,
+            url=info.get("webpage_url") or target,
+            title=info.get("title") or "Playlist",
+            channel=info.get("channel") or info.get("uploader"),
+            thumbnail=_best_thumbnail(info) or entries[0].thumbnail,
+            total=len(entries),
+            skipped=len(raw_entries) - len(entries),
+            entries=entries,
+        )
 
     async def metadata(self, url: str) -> MetadataResponse:
         info = await asyncio.to_thread(self._extract_info, url)
@@ -156,6 +203,13 @@ class YoutubeService:
 
         kind = "video" if _has_video(fmt) else "audio"
         return [_stream_part(fmt, kind)]
+
+
+def extract_playlist_id(url: str) -> str | None:
+    values = parse_qs(urlparse(url).query).get("list")
+    if not values:
+        return None
+    return values[0].strip() or None
 
 
 def _looks_like_url(value: str) -> bool:

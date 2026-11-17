@@ -14,6 +14,17 @@ class SearchResponse(BaseModel):
     results: list[SearchItem]
 
 
+class PlaylistResponse(BaseModel):
+    id: str
+    url: str
+    title: str
+    channel: str | None = None
+    thumbnail: str | None = None
+    total: int
+    skipped: int = 0
+    entries: list[SearchItem]
+
+
 class ErrorDetail(BaseModel):
     code: str
     message: str

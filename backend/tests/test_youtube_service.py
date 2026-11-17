@@ -113,3 +113,54 @@ class StreamSelectionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlaylistIdTests(unittest.TestCase):
+    def test_extracts_list_param(self) -> None:
+        from app.youtube import extract_playlist_id
+
+        self.assertEqual(extract_playlist_id("https://www.youtube.com/playlist?list=PLabc123"), "PLabc123")
+        self.assertEqual(extract_playlist_id("https://www.youtube.com/watch?v=xyz&list=PLdef&index=3"), "PLdef")
+        self.assertIsNone(extract_playlist_id("https://www.youtube.com/watch?v=xyz"))
+
+
+class PlaylistServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_filters_unavailable_and_duplicates(self) -> None:
+        from unittest.mock import patch
+
+        fake_info = {
+            "id": "PLx",
+            "title": "My list",
+            "uploader": "Chan",
+            "entries": [
+                {"id": "a1", "title": "Song A", "url": "https://www.youtube.com/watch?v=a1&list=PLx"},
+                {"id": "b2", "title": "[Private video]"},
+                {"id": "a1", "title": "Song A dup"},
+                {"id": "c3", "title": "Song C", "duration": 120},
+                None,
+            ],
+        }
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, target, download=False):
+                assert target == "https://www.youtube.com/playlist?list=PLx"
+                assert self.opts["noplaylist"] is False
+                return fake_info
+
+        service = YoutubeService(Settings())
+        with patch("app.youtube.YoutubeDL", FakeYDL):
+            result = await service.playlist("https://www.youtube.com/watch?v=a1&list=PLx")
+
+        self.assertEqual(result.title, "My list")
+        self.assertEqual([e.id for e in result.entries], ["a1", "c3"])
+        self.assertEqual(result.entries[0].url, "https://www.youtube.com/watch?v=a1")
+        self.assertEqual(result.skipped, 2)
