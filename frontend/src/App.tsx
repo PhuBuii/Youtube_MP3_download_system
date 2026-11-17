@@ -228,25 +228,30 @@ export default function App() {
   const activeAbortRef = useRef(new Map<string, AbortController>());
   const cancelResolversRef = useRef(new Map<string, () => void>());
   const cancelledJobsRef = useRef(new Set<string>());
+  // Bumped when the component tears down (unmount, StrictMode remount, Vite HMR).
+  // Runs started under an older generation stop touching state and refs.
+  const runGenRef = useRef(0);
 
   useEffect(() => {
     jobsRef.current = jobs;
     saveJobs(jobs);
   }, [jobs]);
 
+  // Pump whenever jobs are (re)queued, not only when the list grows: retries and
+  // jobs re-queued after a teardown (U10) keep the same length.
+  const queuedCount = jobs.filter((job) => job.status === "queued").length;
   useEffect(() => {
     queueEnabledRef.current = queueEnabled;
     if (queueEnabled) pumpQueue();
-  }, [queueEnabled, concurrency, jobs.length]);
+  }, [queueEnabled, concurrency, jobs.length, queuedCount]);
 
   useEffect(() => {
     warmUpFFmpeg();
     return () => {
-      jobsRef.current.forEach((job) => {
-        if (job.downloadUrl) URL.revokeObjectURL(job.downloadUrl);
-      });
-      activeWorkersRef.current.forEach((worker) => worker.terminate());
-      activeAbortRef.current.forEach((controller) => controller.abort());
+      // Do not revoke finished files' object URLs here: in dev the state survives
+      // StrictMode/HMR remounts and those links must keep working. The page
+      // unloading frees them anyway.
+      interruptRunningJobs();
       preloadWorkerRef.current?.terminate();
       // Allow the next mount (React StrictMode remounts once in dev) to warm up
       // again; otherwise the status stays on "đang khởi tạo" forever.
@@ -581,6 +586,40 @@ export default function App() {
     window.setTimeout(pumpQueue, 0);
   }
 
+  /**
+   * Stop every running job and put it back in the queue. Without this a teardown
+   * terminated the transcoders, whose promises then never settled: the jobs stayed
+   * "processing" forever and their slots were never freed (U10).
+   */
+  function interruptRunningJobs() {
+    runGenRef.current += 1;
+    const interrupted = new Set(runningRef.current);
+    runningRef.current.clear();
+    activeWorkersRef.current.forEach((worker) => worker.terminate());
+    activeWorkersRef.current.clear();
+    activeAbortRef.current.forEach((controller) => controller.abort());
+    activeAbortRef.current.clear();
+    cancelResolversRef.current.forEach((resolve) => resolve());
+    cancelResolversRef.current.clear();
+    if (interrupted.size === 0) return;
+    const next = jobsRef.current.map((job) =>
+      interrupted.has(job.id) &&
+      (job.status === "preparing" || job.status === "processing" || job.status === "queued")
+        ? {
+            ...job,
+            status: "queued" as const,
+            stage: "Bị gián đoạn, đang xếp lại",
+            detail: "Trang vừa tải lại phần xử lý nên job này sẽ được chạy lại từ đầu.",
+            phase: "metadata" as const,
+            progress: 0,
+            updatedAt: Date.now(),
+          }
+        : job,
+    );
+    jobsRef.current = next;
+    setJobs(next);
+  }
+
   function pumpQueue() {
     if (!queueEnabledRef.current) return;
     const slots = Math.max(0, concurrency - runningRef.current.size);
@@ -594,9 +633,12 @@ export default function App() {
           !(job.retryAt && job.retryAt > Date.now()),
       )
       .slice(0, slots);
+    const gen = runGenRef.current;
     nextJobs.forEach((job) => {
       runningRef.current.add(job.id);
       void runJob(job).finally(() => {
+        // A stale run must not free a slot the job's new run now holds.
+        if (gen !== runGenRef.current) return;
         runningRef.current.delete(job.id);
         pumpQueue();
       });
@@ -605,6 +647,8 @@ export default function App() {
 
   async function runJob(job: CartJob) {
     if (cancelledJobsRef.current.has(job.id)) return;
+    const gen = runGenRef.current;
+    const stale = () => gen !== runGenRef.current;
     const startedAt = Date.now();
     updateJob(job.id, {
       status: "preparing",
@@ -621,7 +665,7 @@ export default function App() {
 
     try {
       const stream = await extractStreamWithRetry(job);
-      if (cancelledJobsRef.current.has(job.id)) return;
+      if (stale() || cancelledJobsRef.current.has(job.id)) return;
       updateJob(job.id, {
         status: "processing",
         stage: job.useOriginal ? "Đang tải file gốc" : "Đang chuẩn bị FFmpeg",
@@ -638,14 +682,17 @@ export default function App() {
       }
       await transcodeJob(job, stream);
     } catch (err) {
-      if (cancelledJobsRef.current.has(job.id)) return;
+      if (stale() || cancelledJobsRef.current.has(job.id)) return;
       const message =
         err instanceof Error ? err.message : "Tải xuống thất bại.";
       failJob(job.id, message, err instanceof ApiError ? err.status : undefined);
     } finally {
-      activeWorkersRef.current.delete(job.id);
-      activeAbortRef.current.delete(job.id);
-      cancelResolversRef.current.delete(job.id);
+      // Refs now belong to the job's next run (if any); leave them alone.
+      if (!stale()) {
+        activeWorkersRef.current.delete(job.id);
+        activeAbortRef.current.delete(job.id);
+        cancelResolversRef.current.delete(job.id);
+      }
     }
   }
 
