@@ -131,7 +131,16 @@ class YoutubeService:
 
     def _extract_info(self, url: str) -> dict[str, Any]:
         with YoutubeDL(self._base_opts()) as ydl:
-            return ydl.extract_info(url, download=False)
+            info = ydl.extract_info(url, download=False)
+        if not info.get("formats"):
+            # ignore_no_formats_error turns "Private video", "Video unavailable",
+            # bot checks... into an empty stub. Ask once more without it so the
+            # real reason reaches the API layer (mapped in main.handle_ytdlp_error).
+            opts = self._base_opts()
+            opts["ignore_no_formats_error"] = False
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        return info
 
     def _search_item(self, entry: dict[str, Any]) -> SearchItem:
         video_id = entry.get("id") or ""

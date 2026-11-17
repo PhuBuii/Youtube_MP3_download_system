@@ -185,6 +185,7 @@ class FriendlyErrorTests(unittest.TestCase):
     def test_private_and_unavailable_videos(self) -> None:
         self.assertEqual(self.map("ERROR: [youtube] abc: Private video. Sign in")[1], "video_private")
         self.assertEqual(self.map("ERROR: [youtube] abc: Video unavailable")[1], "video_unavailable")
+        self.assertEqual(self.map("ERROR: [youtube] abc: This video is unavailable")[1], "video_unavailable")
 
     def test_unknown_error_keeps_detail_in_hint(self) -> None:
         from app.main import handle_ytdlp_error
@@ -201,3 +202,59 @@ class StreamErrorMessageTests(unittest.TestCase):
             service._select_streams({"formats": []}, "mp3_128")
         self.assertNotIn("player client", str(context.exception))
         self.assertIn("bị xóa", str(context.exception))
+
+
+class RealErrorReasonTests(unittest.TestCase):
+    def test_empty_result_is_retried_without_ignoring_the_error(self) -> None:
+        from unittest.mock import patch
+        from yt_dlp.utils import DownloadError
+
+        calls = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False):
+                calls.append(self.opts["ignore_no_formats_error"])
+                if self.opts["ignore_no_formats_error"]:
+                    return {"id": "x", "title": "youtube video #x", "formats": []}
+                raise DownloadError("ERROR: [youtube] x: Private video. Sign in if you've been granted access")
+
+        service = YoutubeService(Settings())
+        with patch("app.youtube.YoutubeDL", FakeYDL):
+            with self.assertRaises(DownloadError) as context:
+                service._extract_info("https://www.youtube.com/watch?v=x")
+        self.assertEqual(calls, [True, False])
+
+        from app.main import handle_ytdlp_error
+        self.assertEqual(handle_ytdlp_error(context.exception).detail["code"], "video_private")
+
+    def test_videos_with_formats_are_extracted_once(self) -> None:
+        from unittest.mock import patch
+
+        calls = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False):
+                calls.append(1)
+                return {"id": "x", "formats": [{"format_id": "140"}]}
+
+        with patch("app.youtube.YoutubeDL", FakeYDL):
+            YoutubeService(Settings())._extract_info("https://www.youtube.com/watch?v=x")
+        self.assertEqual(len(calls), 1)

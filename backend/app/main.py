@@ -97,7 +97,7 @@ YTDLP_ERROR_RULES: list[tuple[tuple[str, ...], int, str, str, str]] = [
      "Video bị giới hạn độ tuổi nên không tải được.", "Hãy thử video khác."),
     (("not a bot", "too many requests", "http error 429"), 429, "youtube_rate_limited",
      "YouTube đang tạm chặn vì có quá nhiều yêu cầu.", "Hãy đợi vài phút rồi thử lại."),
-    (("video unavailable", "this video has been removed", "is not available"), 404, "video_unavailable",
+    (("video unavailable", "video is unavailable", "this video has been removed", "is not available"), 404, "video_unavailable",
      "Video không còn khả dụng (đã bị xóa hoặc chặn ở khu vực này).", "Hãy thử video khác."),
     (("[youtube:tab]", "playlist does not exist", "the playlist does not exist"), 404, "playlist_not_found",
      "Không tìm thấy playlist.", "Hãy kiểm tra lại link: playlist phải ở chế độ công khai hoặc không công khai (unlisted)."),
