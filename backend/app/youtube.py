@@ -11,6 +11,7 @@ from app.schemas import DebugFormatItem, FormatItem, MetadataResponse, PlaylistR
 YOUTUBE_WATCH_URL = "https://www.youtube.com/watch?v="
 YOUTUBE_PLAYLIST_URL = "https://www.youtube.com/playlist?list="
 UNAVAILABLE_TITLES = {"[private video]", "[deleted video]", "[unavailable video]"}
+HIDDEN_AVAILABILITY = {"private", "premium_only", "subscriber_only", "needs_auth"}
 
 
 class YoutubeService:
@@ -77,7 +78,10 @@ class YoutubeService:
         for entry in raw_entries:
             title = (entry.get("title") or "").strip().lower()
             video_id = entry.get("id")
-            if not video_id or title in UNAVAILABLE_TITLES or video_id in seen:
+            # Private/hidden videos come back from a flat playlist with no title at
+            # all (not only as "[Private video]"); they can never be downloaded.
+            hidden = not title or title in UNAVAILABLE_TITLES or entry.get("availability") in HIDDEN_AVAILABILITY
+            if not video_id or hidden or video_id in seen:
                 continue
             seen.add(video_id)
             item = self._search_item(entry)

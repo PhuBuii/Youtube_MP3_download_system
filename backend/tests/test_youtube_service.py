@@ -137,6 +137,8 @@ class PlaylistServiceTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "b2", "title": "[Private video]"},
                 {"id": "a1", "title": "Song A dup"},
                 {"id": "c3", "title": "Song C", "duration": 120},
+                {"id": "d4", "title": None, "duration": None},
+                {"id": "e5", "title": "Members only", "availability": "subscriber_only"},
                 None,
             ],
         }
@@ -163,7 +165,7 @@ class PlaylistServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.title, "My list")
         self.assertEqual([e.id for e in result.entries], ["a1", "c3"])
         self.assertEqual(result.entries[0].url, "https://www.youtube.com/watch?v=a1")
-        self.assertEqual(result.skipped, 2)
+        self.assertEqual(result.skipped, 4)
 
 
 class FriendlyErrorTests(unittest.TestCase):
