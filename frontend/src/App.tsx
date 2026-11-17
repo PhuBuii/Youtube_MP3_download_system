@@ -50,6 +50,7 @@ import type {
 } from "./types";
 import { createTranscoder, type Transcoder } from "./transcoder";
 import { deleteFiles, loadFiles, pruneFiles, saveFile } from "./fileStore";
+import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
 import { buildZip } from "./zip";
 import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
 
@@ -97,6 +98,10 @@ type CartJob = {
   /** "03 - " style prefix for playlist items so files sort in playlist order. */
   filePrefix?: string;
   playlistTitle?: string;
+  /** 1-based attempt number; transient failures are retried automatically. */
+  attempts?: number;
+  /** Earliest time (ms) a job queued for an automatic retry may start again. */
+  retryAt?: number;
   /** Jobs added together from one playlist share a batch; zipBatch => one ZIP at the end. */
   batchId?: string;
   zipBatch?: boolean;
@@ -524,6 +529,8 @@ export default function App() {
           downloadUrl: undefined,
           error: undefined,
           note: undefined,
+          attempts: undefined,
+          retryAt: undefined,
         };
       }),
     );
@@ -557,7 +564,10 @@ export default function App() {
 
     const nextJobs = jobsRef.current
       .filter(
-        (job) => job.status === "queued" && !runningRef.current.has(job.id),
+        (job) =>
+          job.status === "queued" &&
+          !runningRef.current.has(job.id) &&
+          !(job.retryAt && job.retryAt > Date.now()),
       )
       .slice(0, slots);
     nextJobs.forEach((job) => {
@@ -581,6 +591,8 @@ export default function App() {
       startedAt,
       updatedAt: startedAt,
       error: undefined,
+      note: undefined,
+      retryAt: undefined,
     });
 
     try {
@@ -605,15 +617,7 @@ export default function App() {
       if (cancelledJobsRef.current.has(job.id)) return;
       const message =
         err instanceof Error ? err.message : "Tải xuống thất bại.";
-      updateJob(job.id, {
-        status: "error",
-        stage: "Thất bại",
-        detail: message,
-        phase: "done",
-        progress: 100,
-        error: message,
-        updatedAt: Date.now(),
-      });
+      failJob(job.id, message, err instanceof ApiError ? err.status : undefined);
     } finally {
       activeWorkersRef.current.delete(job.id);
       activeAbortRef.current.delete(job.id);
@@ -773,15 +777,7 @@ export default function App() {
       if (cancelledJobsRef.current.has(job.id)) return;
       const message =
         err instanceof Error ? err.message : "Tải file gốc thất bại.";
-      updateJob(job.id, {
-        status: "error",
-        stage: "Thất bại",
-        detail: message,
-        phase: "done",
-        progress: 100,
-        error: message,
-        updatedAt: Date.now(),
-      });
+      failJob(job.id, message);
     } finally {
       activeAbortRef.current.delete(job.id);
     }
@@ -807,15 +803,7 @@ export default function App() {
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : reason;
-      updateJob(job.id, {
-        status: "error",
-        stage: "Thất bại",
-        detail: message,
-        phase: "done",
-        progress: 100,
-        error: message,
-        updatedAt: Date.now(),
-      });
+      failJob(job.id, message);
     }
   }
 
@@ -854,6 +842,41 @@ export default function App() {
       }
     };
     worker.postMessage({ type: "PRELOAD" });
+  }
+
+  /**
+   * Mark a job as failed -- or, for transient errors (timeouts, 5xx, dropped
+   * connections, expired stream URLs), queue it again with backoff so one hiccup
+   * does not drop a song from a playlist ZIP.
+   */
+  function failJob(id: string, message: string, status?: number) {
+    const attempt = jobsRef.current.find((job) => job.id === id)?.attempts ?? 1;
+    if (isRetryable(status) && attempt < MAX_JOB_ATTEMPTS) {
+      const delay = retryDelayMs(attempt);
+      updateJob(id, {
+        status: "queued",
+        stage: `Tự thử lại (lần ${attempt + 1}/${MAX_JOB_ATTEMPTS})`,
+        detail: `${message} · Sẽ thử lại sau ${delay / 1000}s.`,
+        phase: "metadata",
+        progress: 0,
+        attempts: attempt + 1,
+        retryAt: Date.now() + delay,
+        error: undefined,
+        updatedAt: Date.now(),
+      });
+      window.setTimeout(pumpQueue, delay + 50);
+      return;
+    }
+    updateJob(id, {
+      status: "error",
+      stage: "Thất bại",
+      detail: message,
+      phase: "done",
+      progress: 100,
+      error:
+        attempt > 1 ? `${message} (đã thử ${attempt} lần)` : message,
+      updatedAt: Date.now(),
+    });
   }
 
   function updateJob(id: string, patch: Partial<CartJob>) {
@@ -1735,6 +1758,11 @@ function JobRow({
             </span>
           </div>
         </div>
+      ) : null}
+      {job.status === "queued" && (job.attempts ?? 1) > 1 ? (
+        <p className="line-clamp-2 text-xs text-warn">
+          {job.stage}: {job.detail}
+        </p>
       ) : null}
       {job.status === "error" && job.error ? (
         <p className="text-xs text-danger">{job.error}</p>
