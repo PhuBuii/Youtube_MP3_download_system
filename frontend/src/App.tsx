@@ -205,6 +205,8 @@ export default function App() {
   const zipsRef = useRef<Record<string, ZipBatch>>(zips);
   // Finished files are restored from IndexedDB after a reload; the ZIP step waits for it.
   const [filesRestored, setFilesRestored] = useState(false);
+  // Jobs restored from a previous visit wait for the user instead of starting silently.
+  const [resumeHint, setResumeHint] = useState(false);
   const [defaultChoice, setDefaultChoice] = useState<DownloadChoice>(
     audioChoices[2],
   );
@@ -283,6 +285,11 @@ export default function App() {
         }),
       );
       setFilesRestored(true);
+      // Only when this visit restored unfinished work (not after a manual pause).
+      setResumeHint(
+        initial.some((job) => job.status === "queued") ||
+          doneIds.some((id) => !files.has(id)),
+      );
     });
     return () => {
       cancelled = true;
@@ -499,6 +506,7 @@ export default function App() {
 
   function startQueue() {
     setError(null);
+    setResumeHint(false);
     setQueueEnabled(true);
     queueEnabledRef.current = true;
     pumpQueue();
@@ -1308,6 +1316,17 @@ export default function App() {
               </button>
             </div>
           </div>
+          {resumeHint && !queueEnabled && queueStats.queued > 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-accent/30 bg-accent/10 px-4 py-3">
+              <p className="text-sm">
+                Còn <strong>{queueStats.queued}</strong> file chưa tải xong từ lần trước.
+              </p>
+              <button onClick={startQueue} className="btn-primary h-9">
+                <Play className="h-4 w-4" />
+                Tiếp tục tải
+              </button>
+            </div>
+          ) : null}
           {Object.keys(zips).length > 0 ? (
             <ul className="card divide-y divide-line">
               {Object.entries(zips).map(([batchId, zip]) => {
