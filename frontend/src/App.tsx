@@ -50,6 +50,7 @@ import type {
 } from "./types";
 import { createTranscoder, type Transcoder } from "./transcoder";
 import { deleteFiles, loadFiles, pruneFiles, saveFile } from "./fileStore";
+import { fetchInChunks } from "./rangedFetch";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
 import { buildZip } from "./zip";
 import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
@@ -1811,59 +1812,14 @@ async function fetchStreamBlob(
   signal?: AbortSignal,
 ): Promise<Blob> {
   const proxied = `${CORS_PROXY_URL.replace(/\/$/, "")}/?url=${encodeURIComponent(streamUrl)}`;
-  // Idle timeout (reset on every chunk) so long or slow downloads are not cut off.
-  const idle = new AbortController();
-  let idleTimer = window.setTimeout(() => idle.abort(), STREAM_IDLE_TIMEOUT_MS);
-  const resetIdle = () => {
-    window.clearTimeout(idleTimer);
-    idleTimer = window.setTimeout(() => idle.abort(), STREAM_IDLE_TIMEOUT_MS);
-  };
-  try {
-    const response = await fetch(proxied, {
-      signal: signal ? AbortSignal.any([signal, idle.signal]) : idle.signal,
-    });
-    if (!response.ok)
-      throw new Error(
-        `Không tải được stream: ${response.status}. Direct URL có thể đã hết hạn, hãy bấm thử lại.`,
-      );
-    return await readResponseBlobWithProgress(response, onProgress, resetIdle);
-  } catch (error) {
-    if (idle.signal.aborted && !signal?.aborted) {
-      throw new Error(
-        `Stream không nhận thêm dữ liệu trong ${STREAM_IDLE_TIMEOUT_MS / 1000} giây. Hãy bấm thử lại.`,
-      );
-    }
-    throw error;
-  } finally {
-    window.clearTimeout(idleTimer);
-  }
-}
-
-async function readResponseBlobWithProgress(
-  response: Response,
-  onProgress: (progress: number) => void,
-  onChunk: () => void,
-): Promise<Blob> {
-  if (!response.body) return response.blob();
-
-  const total = Number(response.headers.get("content-length") || 0);
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    onChunk();
-    chunks.push(value);
-    received += value.byteLength;
-    if (total > 0) onProgress(Math.round((received / total) * 100));
-  }
-
-  const parts = chunks.map((chunk) => Uint8Array.from(chunk).buffer);
-  return new Blob(parts, {
-    type: response.headers.get("content-type") ?? "application/octet-stream",
+  // Range chunks: a plain GET of the whole stream is throttled by YouTube (~32 KB/s).
+  const { parts, contentType } = await fetchInChunks(proxied, {
+    signal,
+    idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+    onProgress: (percent) => onProgress(Math.round(percent)),
+  });
+  return new Blob(parts as BlobPart[], {
+    type: contentType ?? "application/octet-stream",
   });
 }
 

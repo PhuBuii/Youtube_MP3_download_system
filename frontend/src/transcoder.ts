@@ -7,6 +7,7 @@
 // It keeps the old worker message protocol so the queue code did not need to change.
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 
+import { fetchInChunks } from "./rangedFetch";
 import type { DownloadChoice, StreamPart } from "./types";
 
 type ProgressStage = "init" | "download" | "write" | "transcode" | "package";
@@ -166,48 +167,17 @@ async function fetchStream(
   onProgress: (progress: number) => void,
 ): Promise<ArrayBuffer> {
   const proxied = `${corsProxyUrl.replace(/\/$/, "")}/?url=${encodeURIComponent(streamUrl)}`;
-  // Idle timeout, not a total one: long tracks on slow links must not be cut off
-  // as long as bytes keep arriving.
-  const idle = new AbortController();
-  let idleTimer = setTimeout(() => idle.abort(), STREAM_IDLE_TIMEOUT_MS);
-  const resetIdle = () => {
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => idle.abort(), STREAM_IDLE_TIMEOUT_MS);
-  };
-
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-  try {
-    const response = await fetch(proxied, { signal: AbortSignal.any([signal, idle.signal]) });
-    if (!response.ok || !response.body) {
-      throw new Error(`Không tải được stream: ${response.status}. Direct URL có thể đã hết hạn, hãy bấm thử lại.`);
-    }
-    const total = Number(response.headers.get("content-length") || 0);
-    const reader = response.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      resetIdle();
-      chunks.push(value);
-      received += value.byteLength;
-      if (total > 0) onProgress((received / total) * 100);
-    }
-  } catch (error) {
-    if (idle.signal.aborted && !signal.aborted) {
-      throw new Error(`Stream không nhận thêm dữ liệu trong ${STREAM_IDLE_TIMEOUT_MS / 1000} giây. Hãy bấm thử lại.`);
-    }
-    throw error;
-  } finally {
-    clearTimeout(idleTimer);
-  }
-
-  const merged = new Uint8Array(received);
+  // Range chunks: a plain GET of the whole stream is throttled by YouTube (~32 KB/s).
+  const { parts, size } = await fetchInChunks(proxied, {
+    signal,
+    idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+    onProgress,
+  });
+  const merged = new Uint8Array(size);
   let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
+  for (const part of parts) {
+    merged.set(part, offset);
+    offset += part.byteLength;
   }
-  onProgress(100);
   return merged.buffer;
 }
