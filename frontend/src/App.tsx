@@ -178,6 +178,9 @@ export default function App() {
   const [manualPick, setManualPick] = useState(false);
   const [theme, setTheme] = useState<Theme>(() => loadTheme());
   const [useOriginalFile, setUseOriginalFile] = useState(false);
+  const [fastEncode, setFastEncode] = useState(false);
+  const fastEncodeRef = useRef(fastEncode);
+  fastEncodeRef.current = fastEncode;
   const [isSearching, setIsSearching] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [searchLimit, setSearchLimit] = useState(INITIAL_SEARCH_LIMIT);
@@ -734,6 +737,7 @@ export default function App() {
         streams: stream.streams,
         choice: job.choice,
         corsProxyUrl: CORS_PROXY_URL,
+        fastEncode: fastEncodeRef.current,
       });
     });
   }
@@ -1138,6 +1142,12 @@ export default function App() {
                 onChange={setUseOriginalFile}
                 title="Tải file gốc"
                 detail="Bỏ qua FFmpeg, tải nhanh hơn nhưng giữ định dạng gốc (m4a/webm/mp4)."
+              />
+              <Toggle
+                checked={fastEncode}
+                onChange={setFastEncode}
+                title="Chuyển mã MP3 nhanh"
+                detail="Nhanh hơn khoảng 1,5 lần với mix dài, chất lượng âm thanh giảm nhẹ ở cùng bitrate."
               />
               <Toggle
                 checked={manualPick}
