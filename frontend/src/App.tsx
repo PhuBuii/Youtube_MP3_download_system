@@ -52,6 +52,7 @@ import { createTranscoder, type Transcoder } from "./transcoder";
 import { deleteFiles, loadFiles, pruneFiles, saveFile, storageUsage, type StorageUsage } from "./fileStore";
 import { fetchInChunks } from "./rangedFetch";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
+import { buildMp3Tags } from "./tags";
 import { buildZip, planZipParts, uniqueNames } from "./zip";
 import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
 
@@ -103,6 +104,9 @@ type CartJob = {
   /** "03 - " style prefix for playlist items so files sort in playlist order. */
   filePrefix?: string;
   playlistTitle?: string;
+  /** Position in the playlist (1-based) and its size, written as the ID3 track number. */
+  trackNumber?: number;
+  trackTotal?: number;
   /** 1-based attempt number; transient failures are retried automatically. */
   attempts?: number;
   /** Earliest time (ms) a job queued for an automatic retry may start again. */
@@ -528,6 +532,8 @@ export default function App() {
         makeJob(video, choice, useOriginalFile, {
           filePrefix: `${String(index + 1).padStart(width, "0")} - `,
           playlistTitle: info.title,
+          trackNumber: index + 1,
+          trackTotal: info.entries.length,
           batchId,
           zipBatch: zipPlaylist,
         }),
@@ -807,6 +813,14 @@ export default function App() {
         choice: job.choice,
         corsProxyUrl: CORS_PROXY_URL,
         fastEncode: fastEncodeRef.current,
+        tags: buildMp3Tags({
+          title: stream.title || job.video.title,
+          channel: job.video.channel,
+          videoId: job.video.id,
+          album: job.playlistTitle,
+          trackNumber: job.trackNumber,
+          trackTotal: job.trackTotal,
+        }),
       });
     });
   }
@@ -2211,7 +2225,10 @@ function makeJob(
   video: SearchItem,
   choice: DownloadChoice,
   useOriginal: boolean,
-  extra: Pick<CartJob, "filePrefix" | "playlistTitle" | "batchId" | "zipBatch"> = {},
+  extra: Pick<
+    CartJob,
+    "filePrefix" | "playlistTitle" | "trackNumber" | "trackTotal" | "batchId" | "zipBatch"
+  > = {},
 ): CartJob {
   return {
     id: `${video.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`,

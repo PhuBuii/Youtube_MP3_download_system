@@ -8,6 +8,7 @@
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 
 import { fetchInChunks } from "./rangedFetch";
+import { coverCrop, type Mp3Tags } from "./tags";
 import type { DownloadChoice, StreamPart } from "./types";
 
 type ProgressStage = "init" | "download" | "write" | "transcode" | "package";
@@ -21,6 +22,8 @@ export type TranscoderRequest =
       corsProxyUrl: string;
       /** Faster LAME setting (-q 7): ~1.5x quicker on long mixes, slightly lower quality. */
       fastEncode?: boolean;
+      /** ID3 tags (+ cover) for MP3 output. */
+      tags?: Mp3Tags;
     };
 
 export type TranscoderMessage =
@@ -98,7 +101,7 @@ export function createTranscoder(): Transcoder {
       }
 
       await ensureLoaded();
-      const { streams, choice, corsProxyUrl, fastEncode } = request;
+      const { streams, choice, corsProxyUrl, fastEncode, tags } = request;
 
       progress("Đang tải stream", 6, "download", "Đang tải dữ liệu media từ Google video server qua CORS proxy.");
       const files = await Promise.all(
@@ -122,9 +125,15 @@ export function createTranscoder(): Transcoder {
 
       if (choice.mediaType === "audio") {
         const input = files.find((file) => file.kind === "audio")?.name ?? files[0].name;
-        await ffmpeg.exec(mp3Args(input, choice.bitrate ?? "128k", fastEncode));
+        const bitrate = choice.bitrate ?? "128k";
+        const code = await ffmpeg.exec(mp3Args(input, bitrate, fastEncode, tags));
+        if (code !== 0) throw new Error(`FFmpeg chuyển mã thất bại (mã lỗi ${code}).`);
         progress("Đang đóng gói file", 99, "package", "Đang đọc file MP3 từ FFmpeg để trình duyệt tải xuống.");
-        done(await ffmpeg.readFile("output.mp3"), "audio/mpeg", "mp3");
+        // Read the tagged MP3 out first: the cover is a nice-to-have and must never
+        // cost the song, even if the muxing step below crashes the wasm module.
+        const mp3 = await ffmpeg.readFile("output.mp3");
+        const withCover = tags?.coverUrl ? await addCover(corsProxyUrl, tags.coverUrl) : null;
+        done(withCover ?? mp3, "audio/mpeg", "mp3");
         return;
       }
 
@@ -137,7 +146,30 @@ export function createTranscoder(): Transcoder {
       progress("Đang đóng gói file", 99, "package", "Đang đọc file MP4 từ FFmpeg để trình duyệt tải xuống.");
       done(await ffmpeg.readFile("output.mp4"), "video/mp4", "mp4");
     } catch (error) {
-      emit({ type: "ERROR", error: error instanceof Error ? error.message : "Chuyển mã thất bại." });
+      // A crashed wasm module rejects with a plain string (e.g. "RuntimeError: ...").
+      const message =
+        error instanceof Error ? error.message : typeof error === "string" && error ? error : "Chuyển mã thất bại.";
+      emit({ type: "ERROR", error: message });
+    }
+  }
+
+  /**
+   * Returns output.mp3 with the YouTube thumbnail as front cover, or null on any
+   * failure. The square crop is done with a canvas: FFmpeg.wasm's own mjpeg
+   * encoder ran out of buffer and crashed the module ("memory access out of bounds").
+   * FFmpeg then only copies streams, which needs no encoder.
+   */
+  async function addCover(corsProxyUrl: string, url: string): Promise<Uint8Array | null> {
+    try {
+      const buffer = await fetchStream(corsProxyUrl, url, abort.signal, () => {});
+      const jpeg = await squareJpeg(new Blob([buffer], { type: "image/jpeg" }));
+      await ffmpeg.writeFile(COVER_FILE, jpeg);
+      const code = await ffmpeg.exec(coverMuxArgs("output.mp3", COVER_FILE, "tagged.mp3"));
+      if (code !== 0) return null;
+      const data = await ffmpeg.readFile("tagged.mp3");
+      return typeof data === "string" ? null : data;
+    } catch {
+      return null;
     }
   }
 
@@ -150,12 +182,64 @@ export function createTranscoder(): Transcoder {
   return handle;
 }
 
+const COVER_FILE = "cover.jpg";
+
+/** Centre-square crop of a thumbnail, re-encoded as JPEG in the browser. */
+async function squareJpeg(source: Blob): Promise<Uint8Array> {
+  const bitmap = await createImageBitmap(source);
+  const { sx, sy, size } = coverCrop(bitmap.width, bitmap.height);
+  const canvas = new OffscreenCanvas(size, size);
+  canvas.getContext("2d")?.drawImage(bitmap, sx, sy, size, size, 0, 0, size, size);
+  bitmap.close();
+  const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 });
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+/** Adds a JPEG as ID3 front cover without re-encoding anything. Exported for tests. */
+export function coverMuxArgs(mp3: string, cover: string, output: string): string[] {
+  return [
+    "-i", mp3,
+    "-i", cover,
+    "-map", "0:a",
+    "-map", "1:v",
+    "-c", "copy",
+    "-disposition:v", "attached_pic",
+    "-metadata:s:v", "title=Album cover",
+    "-metadata:s:v", "comment=Cover (front)",
+    "-id3v2_version", "3",
+    output,
+  ];
+}
+
 /** FFmpeg arguments for the MP3 encode. Exported for tests. */
-export function mp3Args(input: string, bitrate: string, fastEncode = false): string[] {
+export function mp3Args(input: string, bitrate: string, fastEncode = false, tags?: Mp3Tags): string[] {
   // LAME's default algorithm quality is -q 3. -q 7 skips most of the psychoacoustic
   // search: measured 1.5-1.75x faster here at the same bitrate and file size.
   const speed = fastEncode ? ["-compression_level", "7"] : [];
-  return ["-i", input, "-vn", ...speed, "-b:a", bitrate, "output.mp3"];
+  if (!tags) return ["-i", input, "-vn", ...speed, "-b:a", bitrate, "output.mp3"];
+
+  const metadata = (
+    [
+      ["title", tags.title],
+      ["artist", tags.artist],
+      ["album", tags.album],
+      ["track", tags.track],
+    ] as const
+  ).flatMap(([key, value]) => (value ? ["-metadata", `${key}=${value}`] : []));
+
+  return [
+    "-i", input,
+    "-map", "0:a",
+    "-vn",
+    ...speed,
+    "-b:a", bitrate,
+    // Drop the source container's metadata (e.g. "compatible_brands") so only our tags remain.
+    "-map_metadata", "-1",
+    // ID3v2.3: what Windows Explorer and most phones read.
+    "-id3v2_version", "3",
+    ...metadata,
+    "output.mp3",
+  ];
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
