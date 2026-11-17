@@ -108,7 +108,11 @@ for p in "$BACKEND_PORT" "$WORKER_PORT" "$FRONTEND_PORT"; do
   port_busy "$p" && die "Port $p đang bị chiếm. Hãy tắt tiến trình đang dùng port này rồi chạy lại."
 done
 
-start backend  "$ROOT/backend"           "$VENV_PY" -m uvicorn app.main:app --reload --host 127.0.0.1 --port "$BACKEND_PORT"
+# uvicorn --reload never restarts the worker when launched from Git Bash on Windows
+# (it logs "Reloading..." and keeps serving the old code), so it is off there.
+RELOAD_FLAG=()
+[[ "$IS_WINDOWS" == 0 ]] && RELOAD_FLAG=(--reload)
+start backend  "$ROOT/backend"           "$VENV_PY" -m uvicorn app.main:app "${RELOAD_FLAG[@]}" --host 127.0.0.1 --port "$BACKEND_PORT"
 start worker   "$ROOT/cloudflare-worker" npx wrangler dev worker.js --local --port "$WORKER_PORT"
 start frontend "$ROOT/frontend"          npx vite --host 127.0.0.1 --port "$FRONTEND_PORT" --strictPort
 
@@ -131,6 +135,7 @@ wait_for frontend "http://127.0.0.1:$FRONTEND_PORT/"       60
 
 echo
 ok "Mở app: ${c_info}http://127.0.0.1:$FRONTEND_PORT${c_off}  (Ctrl+C để dừng)"
+[[ "$IS_WINDOWS" == 1 ]] && log "Windows: backend không tự reload, sửa code backend xong hãy chạy lại ./run.sh"
 echo
 
 # Gộp log của cả 3 service ra terminal
