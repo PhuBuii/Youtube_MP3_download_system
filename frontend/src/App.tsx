@@ -240,6 +240,10 @@ export default function App() {
       activeWorkersRef.current.forEach((worker) => worker.terminate());
       activeAbortRef.current.forEach((controller) => controller.abort());
       preloadWorkerRef.current?.terminate();
+      // Allow the next mount (React StrictMode remounts once in dev) to warm up
+      // again; otherwise the status stays on "đang khởi tạo" forever.
+      preloadWorkerRef.current = null;
+      preloadStartedRef.current = false;
     };
   }, []);
 
