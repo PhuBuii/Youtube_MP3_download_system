@@ -49,7 +49,7 @@ import type {
   SearchItem,
 } from "./types";
 import { createTranscoder, type Transcoder } from "./transcoder";
-import { deleteFiles, loadFiles, pruneFiles, saveFile } from "./fileStore";
+import { deleteFiles, loadFiles, pruneFiles, saveFile, storageUsage, type StorageUsage } from "./fileStore";
 import { fetchInChunks } from "./rangedFetch";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
 import { buildZip, planZipParts, uniqueNames } from "./zip";
@@ -367,6 +367,24 @@ export default function App() {
   }, [jobs, filesRestored]);
 
   const queueStats = useMemo(() => getQueueStats(jobs), [jobs]);
+
+  // Finished files are kept in IndexedDB across reloads; show how much, so the
+  // browser storage never grows unnoticed. Re-measured shortly after files are
+  // saved or cleared (saveFile/deleteFiles are async).
+  const [storage, setStorage] = useState<StorageUsage | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void storageUsage().then((usage) => {
+        if (!cancelled) setStorage(usage);
+      });
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [queueStats.done, jobs.length]);
+  const storedLabel = storage && storage.bytes > 0 ? formatBytes(storage.bytes) : null;
   const completedPercent =
     jobs.length > 0 ? Math.round((queueStats.done / jobs.length) * 100) : 0;
   const queryIsPlaylist = isPlaylistUrl(query);
@@ -1368,7 +1386,7 @@ export default function App() {
               <p className="text-sm text-muted">
                 {jobs.length === 0
                   ? "Chưa có file nào."
-                  : `${queueStats.running} đang chạy · ${queueStats.queued} chờ · ${queueStats.done}/${jobs.length} xong`}
+                  : `${queueStats.running} đang chạy · ${queueStats.queued} chờ · ${queueStats.done}/${jobs.length} xong${storedLabel ? ` · trình duyệt đang giữ ${storedLabel}` : ""}`}
               </p>
             </div>
             <div className="flex gap-2">
@@ -1376,6 +1394,11 @@ export default function App() {
                 onClick={clearFinishedJobs}
                 disabled={jobs.length === queueStats.queued + queueStats.running}
                 className="btn-outline"
+                title={
+                  storedLabel
+                    ? `Xóa các job đã xong/lỗi/hủy và giải phóng tới ${storedLabel} trong trình duyệt`
+                    : "Xóa các job đã xong/lỗi/hủy"
+                }
               >
                 <Trash2 className="h-4 w-4" />
                 Dọn
@@ -1507,6 +1530,16 @@ export default function App() {
           </summary>
           <div className="space-y-3 border-t border-line px-4 py-3">
             <p className="text-sm text-muted">{warmDetail}</p>
+            {storage ? (
+              <p className="text-sm text-muted">
+                Bộ nhớ trình duyệt: {storage.files} file đã tải
+                {storage.bytes > 0 ? ` (${formatBytes(storage.bytes)})` : ""} được giữ lại để không mất khi tải lại trang
+                {storage.quotaBytes
+                  ? `; hạn mức của trang khoảng ${formatBytes(storage.quotaBytes)}`
+                  : ""}
+                . Bấm Dọn ở hàng đợi để giải phóng.
+              </p>
+            ) : null}
             <ul className="divide-y divide-line rounded-md border border-line">
               {diagnostics.map((item) => (
                 <li

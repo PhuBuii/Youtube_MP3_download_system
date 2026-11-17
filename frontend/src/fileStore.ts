@@ -92,3 +92,44 @@ export async function pruneFiles(keepIds: Set<string>): Promise<void> {
     // ignore
   }
 }
+
+export type StorageUsage = {
+  /** Finished files this app keeps in IndexedDB. */
+  files: number;
+  bytes: number;
+  /** Origin quota from navigator.storage.estimate(). Its usage figure is left out:
+   *  Chrome deliberately reports it imprecisely (measured 174 MB with 528 MB stored). */
+  quotaBytes?: number;
+};
+
+/** How much the browser is holding for us, so it never grows unnoticed. */
+export async function storageUsage(): Promise<StorageUsage> {
+  const usage: StorageUsage = { files: 0, bytes: 0 };
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE, "readonly");
+      const cursor = tx.objectStore(STORE).openCursor();
+      cursor.onsuccess = () => {
+        const current = cursor.result;
+        if (!current) return;
+        if (current.value instanceof Blob) {
+          usage.files += 1;
+          usage.bytes += current.value.size;
+        }
+        current.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // IndexedDB unavailable: report zero files.
+  }
+  try {
+    const estimate = await navigator.storage?.estimate?.();
+    usage.quotaBytes = estimate?.quota;
+  } catch {
+    // estimate() is optional
+  }
+  return usage;
+}
