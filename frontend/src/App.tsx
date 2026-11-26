@@ -209,7 +209,7 @@ export default function App() {
   const [queueEnabled, setQueueEnabled] = useState(false);
   const [warmStatus, setWarmStatus] = useState<WarmStatus>("idle");
   const [warmDetail, setWarmDetail] = useState(
-    "FFmpeg đang chờ khởi tạo tự động.",
+    "Bộ chuyển đổi sẽ tự khởi động.",
   );
   const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>(() =>
     initialDiagnostics(),
@@ -599,7 +599,7 @@ export default function App() {
           ...job,
           status: "queued",
           stage: "Đang chờ thử lại",
-          detail: "Job sẽ bóc direct stream URL mới trước khi tải lại.",
+          detail: "Sẽ lấy liên kết tải mới từ YouTube rồi tải lại.",
           phase: "metadata",
           progress: 0,
           startedAt: undefined,
@@ -627,7 +627,7 @@ export default function App() {
     updateJob(id, {
       status: "cancelled",
       stage: "Đã hủy",
-      detail: "Job đã dừng. Bấm thử lại để bóc stream mới và chạy lại.",
+      detail: "Đã dừng. Bấm Thử lại để tải lại từ đầu.",
       phase: "done",
       progress: 100,
       updatedAt: Date.now(),
@@ -702,8 +702,8 @@ export default function App() {
     const startedAt = Date.now();
     updateJob(job.id, {
       status: "preparing",
-      stage: "Đang lấy stream",
-      detail: "Backend đang bóc direct stream URL mới nhất.",
+      stage: "Đang chuẩn bị",
+      detail: "Đang lấy liên kết tải từ YouTube…",
       phase: "metadata",
       progress: 2,
       startedAt,
@@ -718,10 +718,10 @@ export default function App() {
       if (stale() || cancelledJobsRef.current.has(job.id)) return;
       updateJob(job.id, {
         status: "processing",
-        stage: job.useOriginal ? "Đang tải file gốc" : "Đang chuẩn bị FFmpeg",
+        stage: job.useOriginal ? "Đang tải file gốc" : "Đang bắt đầu tải",
         detail: job.useOriginal
-          ? "Bỏ qua FFmpeg.wasm để tải nhanh stream gốc."
-          : "Đã có stream URL. Đang xử lý trong Web Worker.",
+          ? "Tải nguyên file từ YouTube, không xử lý thêm."
+          : "Đã có liên kết tải, đang bắt đầu…",
         phase: job.useOriginal ? "download" : "metadata",
         progress: 4,
         source: describeSource(stream.streams.find((part) => part.kind === "audio")),
@@ -763,8 +763,8 @@ export default function App() {
         }
         const waitMs = RATE_LIMIT_BASE_WAIT_MS * (attempt + 1);
         updateJob(job.id, {
-          stage: "Đang chờ giới hạn tần suất",
-          detail: `Backend đang giới hạn yêu cầu, tự thử lại sau ${waitMs / 1000}s.`,
+          stage: "YouTube đang giới hạn lượt tải",
+          detail: `YouTube tạm giới hạn số lượt, tự thử lại sau ${waitMs / 1000} giây.`,
           updatedAt: Date.now(),
         });
         await new Promise((resolve) => window.setTimeout(resolve, waitMs));
@@ -875,7 +875,7 @@ export default function App() {
           updateJob(job.id, {
             status: "processing",
             stage: "Đang tải file gốc",
-            detail: "Đang tải qua CORS proxy.",
+            detail: "Đang tải…",
             phase: "download",
             progress: Math.min(98, progress),
             updatedAt: Date.now(),
@@ -897,7 +897,7 @@ export default function App() {
         status: "done",
         stage: "Đã tải file gốc",
         detail:
-          "File gốc đã sẵn sàng. Chế độ này nhanh hơn vì không dùng FFmpeg.",
+          "File gốc đã sẵn sàng.",
         phase: "done",
         progress: 100,
         filename,
@@ -922,15 +922,15 @@ export default function App() {
     try {
       updateJob(job.id, {
         status: "fallback",
-        stage: "FFmpeg chưa sẵn sàng",
-        detail: "Đang tải stream gốc thay thế. Lý do: " + reason,
+        stage: "Chuyển sang tải file gốc",
+        detail: "Không xử lý được nên tải nguyên file gốc. Lý do: " + reason,
         phase: "fallback",
         progress: 5,
         updatedAt: Date.now(),
       });
       await downloadOriginalJob(job, stream);
       updateJob(job.id, {
-        note: `Đã tải file gốc thay vì chuyển mã. Lý do: ${reason}`,
+        note: `Đã tải nguyên file gốc thay vì xử lý. Lý do: ${reason}`,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : reason;
@@ -948,7 +948,7 @@ export default function App() {
     preloadStartedRef.current = true;
 
     setWarmStatus("warming");
-    setWarmDetail("Browser đang tải và compile FFmpeg.wasm.");
+    setWarmDetail("Đang khởi động bộ chuyển đổi (chỉ lâu ở lần đầu).");
     const worker = createTranscoder();
     preloadWorkerRef.current?.terminate();
     preloadWorkerRef.current = worker;
@@ -963,7 +963,7 @@ export default function App() {
       }
       if (message.type === "READY") {
         setWarmStatus("ready");
-        setWarmDetail("FFmpeg đã sẵn sàng cho các job cần chuyển mã.");
+        setWarmDetail("Bộ chuyển đổi đã sẵn sàng.");
       }
       if (message.type === "ERROR") {
         setWarmStatus("error");
@@ -1257,7 +1257,7 @@ export default function App() {
                 checked={useOriginalFile}
                 onChange={setUseOriginalFile}
                 title="Tải file gốc"
-                detail="Bỏ qua FFmpeg, tải nhanh hơn nhưng giữ định dạng gốc (m4a/webm/mp4)."
+                detail="Tải nguyên file YouTube (webm/m4a/mp4), không gắn tên bài hay ảnh bìa. Muốn giữ chất lượng gốc có kèm thẻ, chọn “Chất lượng gốc” ở Định dạng."
               />
               <Toggle
                 checked={fastEncode}
@@ -1597,7 +1597,7 @@ export default function App() {
               <span
                 className={`h-2 w-2 rounded-full ${warmStatus === "ready" ? "bg-ok" : warmStatus === "error" ? "bg-danger" : "bg-warn"}`}
               />
-              Hệ thống · {warmLabel(warmStatus)}
+              Chẩn đoán kỹ thuật · {warmLabel(warmStatus)}
             </span>
             <ChevronDown className="h-4 w-4 text-muted transition group-open:rotate-180" />
           </summary>
@@ -2040,13 +2040,13 @@ function getQueueStats(jobs: CartJob[]) {
 
 function phaseLabel(phase: ProgressPhase) {
   const labels: Record<ProgressPhase, string> = {
-    metadata: "Stream",
-    init: "FFmpeg",
+    metadata: "Chuẩn bị",
+    init: "Khởi động",
     download: "Tải",
-    write: "Ghi",
-    transcode: "Mã hóa",
-    package: "Đóng gói",
-    fallback: "Fallback",
+    write: "Chuẩn bị",
+    transcode: "Xử lý",
+    package: "Hoàn tất",
+    fallback: "File gốc",
     done: "Xong",
   };
   return labels[phase];
@@ -2054,13 +2054,13 @@ function phaseLabel(phase: ProgressPhase) {
 
 function phaseWaitHint(phase: ProgressPhase) {
   const hints: Record<ProgressPhase, string> = {
-    metadata: "Backend đang bóc URL stream.",
-    init: "FFmpeg.wasm đang khởi tạo.",
-    download: "Đang tải media qua proxy.",
-    write: "Đang nạp dữ liệu vào FFmpeg.",
-    transcode: "Đang dùng CPU của browser.",
-    package: "Đang tạo file tải xuống.",
-    fallback: "Đang tải stream gốc thay thế.",
+    metadata: "Đang lấy liên kết tải từ YouTube.",
+    init: "Đang khởi động bộ chuyển đổi.",
+    download: "Đang tải từ YouTube.",
+    write: "Đang chuẩn bị file.",
+    transcode: "Đang xử lý ngay trên máy bạn.",
+    package: "Đang hoàn tất file.",
+    fallback: "Đang tải nguyên file gốc.",
     done: "Đã xử lý xong.",
   };
   return hints[phase];
@@ -2094,10 +2094,10 @@ function statusClass(status: JobStatus) {
 
 function warmLabel(status: WarmStatus) {
   const labels: Record<WarmStatus, string> = {
-    idle: "FFmpeg chờ",
-    warming: "FFmpeg đang khởi tạo",
-    ready: "FFmpeg sẵn sàng",
-    error: "FFmpeg lỗi",
+    idle: "Bộ chuyển đổi chờ",
+    warming: "Bộ chuyển đổi đang khởi động",
+    ready: "Bộ chuyển đổi sẵn sàng",
+    error: "Bộ chuyển đổi lỗi",
   };
   return labels[status];
 }

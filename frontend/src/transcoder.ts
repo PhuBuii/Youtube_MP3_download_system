@@ -76,7 +76,7 @@ export function createTranscoder(): Transcoder {
 
   async function ensureLoaded() {
     if (loaded) return;
-    progress("Đang khởi tạo FFmpeg", 1, "init", "Lần đầu có thể mất vài giây vì browser phải tải và compile FFmpeg.wasm (~32MB).");
+    progress("Đang khởi động bộ chuyển đổi", 1, "init", "Lần đầu mất vài giây để tải bộ chuyển đổi (~32 MB), các lần sau nhanh hơn.");
     const baseUrl = `${window.location.origin}/ffmpeg`;
     await withTimeout(
       ffmpeg.load({
@@ -86,10 +86,10 @@ export function createTranscoder(): Transcoder {
         classWorkerURL: `${baseUrl}/esm/worker.js`,
       }),
       LOAD_TIMEOUT_MS,
-      "Không khởi tạo được FFmpeg trong 180 giây. Hãy kiểm tra /ffmpeg/ffmpeg-core.wasm và /ffmpeg/esm/worker.js trong Network tab.",
+      "Không khởi động được bộ chuyển đổi sau 180 giây. Hãy tải lại trang; nếu vẫn lỗi, mở mục Chẩn đoán kỹ thuật ở cuối trang.",
     );
     loaded = true;
-    progress("FFmpeg đã sẵn sàng", 5, "init", "Đã khởi tạo xong bộ chuyển mã trong browser.");
+    progress("Bộ chuyển đổi đã sẵn sàng", 5, "init", "Đã khởi động xong.");
   }
 
   async function run(request: TranscoderRequest) {
@@ -103,24 +103,24 @@ export function createTranscoder(): Transcoder {
       await ensureLoaded();
       const { streams, choice, corsProxyUrl, fastEncode, tags } = request;
 
-      progress("Đang tải stream", 6, "download", "Đang tải dữ liệu media từ Google video server qua CORS proxy.");
+      progress("Đang tải", 6, "download", "Đang tải từ YouTube.");
       const files = await Promise.all(
         streams.map(async (stream, index) => {
           const extension = stream.ext || (stream.kind === "video" ? "mp4" : "m4a");
           const name = `${stream.kind}-${index}.${extension}`;
           const buffer = await fetchStream(corsProxyUrl, stream.url, abort.signal, (value) => {
-            progress("Đang tải stream", Math.min(48, 8 + value * 0.4), "download", `Đã tải ${Math.round(value)}% stream ${stream.kind}.`);
+            progress("Đang tải", Math.min(48, 8 + value * 0.4), "download", `Đã tải ${Math.round(value)}% ${stream.kind === "audio" ? "âm thanh" : "hình"}.`);
           });
-          progress("Đang ghi file vào FFmpeg", 49, "write", "Đang đưa dữ liệu vào bộ nhớ ảo của FFmpeg.wasm.");
+          progress("Đang chuẩn bị file", 49, "write", "Đang chuẩn bị file để xử lý.");
           await ffmpeg.writeFile(name, new Uint8Array(buffer));
           return { ...stream, name };
         }),
       );
 
-      progress("Đang chuyển mã", 50, "transcode", "FFmpeg đang xử lý trong trình duyệt. Tốc độ phụ thuộc CPU, RAM và độ dài media.");
+      progress("Đang xử lý", 50, "transcode", "Xử lý ngay trên máy bạn; tốc độ tùy máy và độ dài bài.");
       ffmpeg.on("progress", ({ progress: ratio }) => {
         const pct = Math.max(0, Math.min(1, ratio));
-        progress("Đang chuyển mã", Math.min(98, 50 + pct * 48), "transcode", `FFmpeg đã xử lý ${Math.round(pct * 100)}% tác vụ chuyển mã.`);
+        progress("Đang xử lý", Math.min(98, 50 + pct * 48), "transcode", `Đã xử lý ${Math.round(pct * 100)}%.`);
       });
 
       if (choice.mediaType === "audio" && choice.keepCodec) {
@@ -150,8 +150,8 @@ export function createTranscoder(): Transcoder {
         const input = files.find((file) => file.kind === "audio")?.name ?? files[0].name;
         const bitrate = choice.bitrate ?? "128k";
         const code = await ffmpeg.exec(mp3Args(input, bitrate, fastEncode, tags));
-        if (code !== 0) throw new Error(`FFmpeg chuyển mã thất bại (mã lỗi ${code}).`);
-        progress("Đang đóng gói file", 99, "package", "Đang đọc file MP3 từ FFmpeg để trình duyệt tải xuống.");
+        if (code !== 0) throw new Error(`Chuyển sang MP3 thất bại (mã lỗi ${code}).`);
+        progress("Đang hoàn tất", 99, "package", "Đang hoàn tất file MP3.");
         // Read the tagged MP3 out first: the cover is a nice-to-have and must never
         // cost the song, even if the muxing step below crashes the wasm module.
         const mp3 = await ffmpeg.readFile("output.mp3");
@@ -166,7 +166,7 @@ export function createTranscoder(): Transcoder {
         ? ["-i", video, "-i", audio, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", "output.mp4"]
         : ["-i", video, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", "output.mp4"];
       await ffmpeg.exec(args);
-      progress("Đang đóng gói file", 99, "package", "Đang đọc file MP4 từ FFmpeg để trình duyệt tải xuống.");
+      progress("Đang hoàn tất", 99, "package", "Đang hoàn tất file MP4.");
       done(await ffmpeg.readFile("output.mp4"), "video/mp4", "mp4");
     } catch (error) {
       // A crashed wasm module rejects with a plain string (e.g. "RuntimeError: ...").
@@ -207,7 +207,7 @@ export function createTranscoder(): Transcoder {
   }
 
   function done(data: Uint8Array | string, mimeType: string, extension: string) {
-    if (typeof data === "string") throw new Error("FFmpeg trả về dữ liệu dạng text thay vì binary.");
+    if (typeof data === "string") throw new Error("Không đọc được file kết quả.");
     // Copy into a plain ArrayBuffer (FFmpeg may hand back a view on a SharedArrayBuffer).
     emit({ type: "DONE", buffer: data.slice().buffer as ArrayBuffer, mimeType, extension });
   }
