@@ -127,13 +127,18 @@ export function createTranscoder(): Transcoder {
         // Listening quality first: copy YouTube's stream bit-for-bit into a proper
         // container with tags and cover. No second lossy generation.
         const source = files.find((file) => file.kind === "audio") ?? files[0];
-        const container = remuxContainer(source.ext, source.acodec);
+        // AAC preset but YouTube had no AAC stream (rare): encode to AAC so the
+        // file still plays on Opus-less players. Otherwise copy bit-for-bit.
+        const encodeAac = choice.codec === "aac" && remuxContainer(source.ext, source.acodec).ext !== "m4a";
+        const container = encodeAac ? { ext: "m4a", mime: "audio/mp4" } : remuxContainer(source.ext, source.acodec);
         const output = `output.${container.ext}`;
         const cover = tags?.coverUrl ? await fetchSquareCover(corsProxyUrl, tags.coverUrl) : null;
         const picture =
           cover && container.ext === "opus" ? flacPictureBase64(cover.data, cover.size, cover.size) : undefined;
         progress("Đang đóng gói", 80, "transcode", "Giữ nguyên luồng âm thanh gốc, chỉ gắn tên bài và ảnh bìa.");
-        const code = await ffmpeg.exec(remuxArgs(source.name, output, tags, picture));
+        const code = await ffmpeg.exec(
+          encodeAac ? aacEncodeArgs(source.name, output, tags) : remuxArgs(source.name, output, tags, picture),
+        );
         if (code !== 0) throw new Error(`Không đóng gói được file gốc (mã lỗi ${code}).`);
         let data = await ffmpeg.readFile(output);
         if (cover && container.ext === "m4a") {
@@ -261,6 +266,19 @@ export function remuxArgs(input: string, output: string, tags?: Mp3Tags, picture
     "-map_metadata", "-1",
     ...metadataArgs(tags),
     ...(picture ? ["-metadata", `METADATA_BLOCK_PICTURE=${picture}`] : []),
+    output,
+  ];
+}
+
+/** Fallback for the AAC preset when the source is not AAC: one AAC encode at 256k. */
+export function aacEncodeArgs(input: string, output: string, tags?: Mp3Tags): string[] {
+  return [
+    "-i", input,
+    "-map", "0:a",
+    "-c:a", "aac",
+    "-b:a", "256k",
+    "-map_metadata", "-1",
+    ...metadataArgs(tags),
     output,
   ];
 }

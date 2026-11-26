@@ -2,7 +2,7 @@ import type { DownloadChoice, FormatItem } from "./types";
 
 export function toBackendFormatId(choice: DownloadChoice): string {
   if (choice.formatId) return choice.formatId;
-  if (choice.keepCodec) return "best_audio";
+  if (choice.keepCodec) return choice.codec === "aac" ? "best_aac" : "best_audio";
   if (choice.mediaType === "audio") {
     return `mp3_${choice.bitrate?.replace("k", "") ?? "128"}`;
   }

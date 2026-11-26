@@ -181,6 +181,19 @@ class YoutubeService:
         if not formats:
             raise ValueError("Không tìm thấy video hoặc video không có luồng tải được (có thể đã bị xóa, riêng tư hoặc bị chặn).")
 
+        if format_id == "best_aac":
+            # For players without Opus (Sony Walkman, Apple): YouTube's best AAC
+            # stream, kept as-is. Without one, fall back to best_audio; the browser
+            # then encodes to AAC so the file still plays.
+            aac = [
+                f for f in formats
+                if _is_audio(f) and _is_media_file(f) and f.get("url") and not _is_drc(f)
+                and str(f.get("acodec") or "").startswith("mp4a")
+            ]
+            if aac:
+                return [_stream_part(max(aac, key=lambda f: f.get("abr") or f.get("tbr") or 0), "audio")]
+            format_id = "best_audio"
+
         if format_id == "best_audio":
             # For listening as-is (no re-encode): the best Opus stream, else the best
             # audio-only stream. "-drc" variants have their dynamic range compressed

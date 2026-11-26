@@ -140,6 +140,8 @@ type WorkerMessage =
 const audioChoices: DownloadChoice[] = [
   // Default: YouTube's best stream kept as-is (no second lossy encode).
   { mediaType: "audio", keepCodec: true, label: "Chất lượng gốc (không nén lại)" },
+  // Same idea for players without Opus (Sony Walkman, Apple Music): YouTube's AAC as-is.
+  { mediaType: "audio", keepCodec: true, codec: "aac", label: "Gốc AAC .m4a (Walkman, Apple)" },
   { mediaType: "audio", bitrate: "320k" },
   { mediaType: "audio", bitrate: "256k" },
   { mediaType: "audio", bitrate: "128k" },
@@ -182,7 +184,7 @@ const RATE_LIMIT_BASE_WAIT_MS = 15000;
 const presetChoices: DownloadChoice[] = [...audioChoices, ...videoChoices];
 
 function presetKey(choice: DownloadChoice) {
-  if (choice.keepCodec) return `${choice.mediaType}-original`;
+  if (choice.keepCodec) return `${choice.mediaType}-original${choice.codec ? `-${choice.codec}` : ""}`;
   return `${choice.mediaType}-${choice.bitrate ?? choice.resolution ?? ""}`;
 }
 

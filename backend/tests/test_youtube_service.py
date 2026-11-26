@@ -218,6 +218,18 @@ class BestAudioSelectionTests(unittest.TestCase):
         part = self.pick([_fmt("251-drc", "webm", "opus", 140.0), _fmt("251", "webm", "opus", 130.0)])
         self.assertEqual(part.format_id, "251")
 
+    def test_best_aac_picks_aac_even_when_opus_is_better(self) -> None:
+        part = self.service._select_streams(
+            {"formats": [_fmt("251", "webm", "opus", 160.0), _fmt("140-drc", "m4a", "mp4a.40.2", 130.0),
+                         _fmt("140", "m4a", "mp4a.40.2", 129.5), _fmt("139", "m4a", "mp4a.40.5", 48.0)]},
+            "best_aac",
+        )[0]
+        self.assertEqual(part.format_id, "140")
+
+    def test_best_aac_without_aac_falls_back_to_best_audio(self) -> None:
+        part = self.service._select_streams({"formats": [_fmt("251", "webm", "opus", 160.0)]}, "best_aac")[0]
+        self.assertEqual(part.format_id, "251")
+
     def test_falls_back_to_best_aac_without_opus(self) -> None:
         part = self.pick([_fmt("139", "m4a", "mp4a.40.5", 48.0), _fmt("140", "m4a", "mp4a.40.2", 129.5)])
         self.assertEqual(part.format_id, "140")

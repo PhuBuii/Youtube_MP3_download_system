@@ -74,3 +74,10 @@ test("cover mux for m4a has no ID3 flag", () => {
   assert.ok(!exports.coverMuxArgs("o.m4a", "c.jpg", "t.m4a", false).includes("-id3v2_version"));
   assert.ok(exports.coverMuxArgs("o.mp3", "c.jpg", "t.mp3").includes("-id3v2_version"));
 });
+
+test("AAC fallback encodes once to 256k AAC in .m4a", () => {
+  const args = [...exports.aacEncodeArgs("audio-0.webm", "output.m4a", { title: "T" })];
+  assert.equal(args[args.indexOf("-c:a") + 1], "aac");
+  assert.equal(args[args.indexOf("-b:a") + 1], "256k");
+  assert.equal(args.at(-1), "output.m4a");
+});

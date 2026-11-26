@@ -45,3 +45,8 @@ test("original-quality choice asks the backend for best_audio", async () => {
   const { toBackendFormatId } = await loadDownloadModule();
   assert.equal(toBackendFormatId({ mediaType: "audio", keepCodec: true }), "best_audio");
 });
+
+test("AAC original-quality choice asks the backend for best_aac", async () => {
+  const { toBackendFormatId } = await loadDownloadModule();
+  assert.equal(toBackendFormatId({ mediaType: "audio", keepCodec: true, codec: "aac" }), "best_aac");
+});

@@ -64,6 +64,8 @@ export type DownloadChoice = {
   mediaType: "audio" | "video";
   /** Keep YouTube's best audio stream as-is (remux + tags, no re-encode). */
   keepCodec?: boolean;
+  /** With keepCodec: require AAC/.m4a (Sony Walkman, Apple cannot play Opus). */
+  codec?: "aac";
   bitrate?: "320k" | "256k" | "128k" | "64k";
   resolution?: "1080p" | "720p" | "480p" | "360p";
   formatId?: string;
