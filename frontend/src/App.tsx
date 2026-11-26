@@ -53,7 +53,7 @@ import { deleteFiles, loadFiles, pruneFiles, saveFile, storageUsage, type Storag
 import { fetchInChunks } from "./rangedFetch";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
 import { buildMp3Tags } from "./tags";
-import { clearSummary, describeSource } from "./ui";
+import { APP_NAME, clearSummary, describeSource, tabTitle } from "./ui";
 import { buildZip, planZipParts, uniqueNames } from "./zip";
 import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
 
@@ -403,6 +403,28 @@ export default function App() {
     if (queueStats.done > 0) void navigator.storage?.persist?.().catch(() => false);
   }, [queueStats.done > 0]);
 
+  // Progress in the tab title, so a long playlist can be followed from another tab.
+  useEffect(() => {
+    document.title = tabTitle({ ...queueStats, total: jobs.length }, APP_NAME);
+  }, [queueStats, jobs.length]);
+
+  // When the queue goes idle, notify unless a playlist ZIP is still on its way
+  // (that one notifies itself once it is ready).
+  const wasBusyRef = useRef(false);
+  const doneAtStartRef = useRef(0);
+  useEffect(() => {
+    const busy = queueStats.running + queueStats.queued > 0;
+    if (!wasBusyRef.current && busy) doneAtStartRef.current = queueStats.done;
+    const finishedNow = queueStats.done - doneAtStartRef.current;
+    if (wasBusyRef.current && !busy && finishedNow > 0) {
+      const zipPending = Object.values(zipsRef.current).some(
+        (zip) => zip.status === "waiting" || zip.status === "building",
+      );
+      if (!zipPending) notifyDone("Đã tải xong", `${finishedNow} bài đã sẵn sàng.`);
+    }
+    wasBusyRef.current = busy;
+  }, [queueStats]);
+
   // "Dọn" deletes the browser copies of finished files: ask first (it cannot be undone).
   const [confirmClear, setConfirmClear] = useState(false);
   const clearButtonRef = useRef<HTMLButtonElement>(null);
@@ -458,6 +480,8 @@ export default function App() {
     setIsSearching(true);
     const nextQuery = query.trim();
     const isPlaylist = isPlaylistUrl(nextQuery);
+    // A playlist takes minutes: ask (once, during this click) to notify when it is done.
+    if (isPlaylist) requestDoneNotifications();
     try {
       setLastSearchQuery(nextQuery);
       setSearchLimit(INITIAL_SEARCH_LIMIT);
@@ -1102,6 +1126,10 @@ export default function App() {
         triggerBrowserDownload(part.url, part.filename);
         parts.push(part);
       }
+      notifyDone(
+        `“${zip.title}” đã sẵn sàng`,
+        `${files.length} bài · ${formatBytes(parts.reduce((sum, part) => sum + part.size, 0))}`,
+      );
       updateZip(batchId, {
         status: "ready",
         url: parts[0].url,
@@ -2069,9 +2097,9 @@ function phaseWaitHint(phase: ProgressPhase) {
 function statusLabel(status: JobStatus) {
   const labels: Record<JobStatus, string> = {
     queued: "Chờ",
-    preparing: "Stream",
+    preparing: "Chuẩn bị",
     processing: "Đang chạy",
-    fallback: "Fallback",
+    fallback: "File gốc",
     done: "Xong",
     cancelled: "Đã hủy",
     error: "Lỗi",
@@ -2376,6 +2404,26 @@ function loadSavedZips(): Record<string, ZipBatch> {
     );
   } catch {
     return {};
+  }
+}
+
+function requestDoneNotifications() {
+  try {
+    if ("Notification" in window && Notification.permission === "default") {
+      void Notification.requestPermission().catch(() => undefined);
+    }
+  } catch {
+    // Notifications are optional.
+  }
+}
+
+/** System notification, only when the user is looking elsewhere and allowed it. */
+function notifyDone(title: string, body: string) {
+  try {
+    if (!("Notification" in window) || Notification.permission !== "granted" || !document.hidden) return;
+    new Notification(title, { body, icon: "/pb-logo.png", tag: "pb-media-fetch-done" });
+  } catch {
+    // Notifications are optional.
   }
 }
 
