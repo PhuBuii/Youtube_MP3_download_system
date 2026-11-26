@@ -55,3 +55,34 @@ export function coverCrop(width: number, height: number): { sx: number; sy: numb
   const size = Math.max(1, Math.floor(Math.min(width, height, (width * 9) / 16)));
   return { sx: Math.floor((width - size) / 2), sy: Math.floor((height - size) / 2), size };
 }
+
+/**
+ * Ogg/Opus has no ID3; covers go in a METADATA_BLOCK_PICTURE comment holding a
+ * base64 FLAC picture block (big-endian fields). Type 3 = front cover.
+ */
+export function flacPictureBase64(jpeg: Uint8Array, width: number, height: number): string {
+  const mime = new TextEncoder().encode("image/jpeg");
+  const block = new Uint8Array(32 + mime.length + jpeg.length);
+  const view = new DataView(block.buffer);
+  let offset = 0;
+  const u32 = (value: number) => {
+    view.setUint32(offset, value, false);
+    offset += 4;
+  };
+  u32(3); // picture type: front cover
+  u32(mime.length);
+  block.set(mime, offset);
+  offset += mime.length;
+  u32(0); // description length (empty)
+  u32(width);
+  u32(height);
+  u32(24); // colour depth
+  u32(0); // indexed colours (none)
+  u32(jpeg.length);
+  block.set(jpeg, offset);
+  let binary = "";
+  for (let i = 0; i < block.length; i += 0x8000) {
+    binary += String.fromCharCode(...block.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}

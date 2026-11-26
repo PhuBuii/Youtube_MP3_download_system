@@ -48,6 +48,9 @@ export type StreamPart = {
   url: string;
   ext?: string | null;
   format_id: string;
+  acodec?: string | null;
+  abr?: number | null;
+  asr?: number | null;
 };
 
 export type ExtractStreamResponse = {
@@ -59,6 +62,8 @@ export type ExtractStreamResponse = {
 
 export type DownloadChoice = {
   mediaType: "audio" | "video";
+  /** Keep YouTube's best audio stream as-is (remux + tags, no re-encode). */
+  keepCodec?: boolean;
   bitrate?: "320k" | "256k" | "128k" | "64k";
   resolution?: "1080p" | "720p" | "480p" | "360p";
   formatId?: string;

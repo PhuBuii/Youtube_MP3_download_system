@@ -181,6 +181,20 @@ class YoutubeService:
         if not formats:
             raise ValueError("Không tìm thấy video hoặc video không có luồng tải được (có thể đã bị xóa, riêng tư hoặc bị chặn).")
 
+        if format_id == "best_audio":
+            # For listening as-is (no re-encode): the best Opus stream, else the best
+            # audio-only stream. "-drc" variants have their dynamic range compressed
+            # by YouTube, which is exactly what careful listeners do not want.
+            audio_only = [
+                f for f in formats
+                if _is_audio(f) and _is_media_file(f) and f.get("url") and not _is_drc(f)
+            ]
+            if audio_only:
+                opus = [f for f in audio_only if str(f.get("acodec") or "").startswith("opus")]
+                fmt = max(opus or audio_only, key=lambda f: f.get("abr") or f.get("tbr") or 0)
+                return [_stream_part(fmt, "audio")]
+            format_id = "auto_audio"
+
         if format_id in {"auto_audio", "mp3_128", "mp3_320", "mp3_256", "mp3_64"}:
             audio_candidates = [f for f in formats if _has_audio(f) and _is_media_file(f) and f.get("url")]
             if not audio_candidates:
@@ -283,10 +297,18 @@ def _format_item(fmt: dict[str, Any], item_type: str) -> FormatItem:
     )
 
 
+def _is_drc(fmt: dict[str, Any]) -> bool:
+    return str(fmt.get("format_id") or "").endswith("-drc") or "drc" in str(fmt.get("format_note") or "").lower()
+
+
 def _stream_part(fmt: dict[str, Any], kind: str) -> StreamPart:
+    acodec = fmt.get("acodec")
     return StreamPart(
         kind=kind,
         url=fmt["url"],
         ext=fmt.get("ext"),
         format_id=str(fmt.get("format_id")),
+        acodec=acodec if acodec not in {None, "none"} else None,
+        abr=fmt.get("abr"),
+        asr=fmt.get("asr"),
     )

@@ -8,7 +8,7 @@
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 
 import { fetchInChunks } from "./rangedFetch";
-import { coverCrop, type Mp3Tags } from "./tags";
+import { coverCrop, flacPictureBase64, type Mp3Tags } from "./tags";
 import type { DownloadChoice, StreamPart } from "./types";
 
 type ProgressStage = "init" | "download" | "write" | "transcode" | "package";
@@ -123,6 +123,29 @@ export function createTranscoder(): Transcoder {
         progress("Đang chuyển mã", Math.min(98, 50 + pct * 48), "transcode", `FFmpeg đã xử lý ${Math.round(pct * 100)}% tác vụ chuyển mã.`);
       });
 
+      if (choice.mediaType === "audio" && choice.keepCodec) {
+        // Listening quality first: copy YouTube's stream bit-for-bit into a proper
+        // container with tags and cover. No second lossy generation.
+        const source = files.find((file) => file.kind === "audio") ?? files[0];
+        const container = remuxContainer(source.ext, source.acodec);
+        const output = `output.${container.ext}`;
+        const cover = tags?.coverUrl ? await fetchSquareCover(corsProxyUrl, tags.coverUrl) : null;
+        const picture =
+          cover && container.ext === "opus" ? flacPictureBase64(cover.data, cover.size, cover.size) : undefined;
+        progress("Đang đóng gói", 80, "transcode", "Giữ nguyên luồng âm thanh gốc, chỉ gắn tên bài và ảnh bìa.");
+        const code = await ffmpeg.exec(remuxArgs(source.name, output, tags, picture));
+        if (code !== 0) throw new Error(`Không đóng gói được file gốc (mã lỗi ${code}).`);
+        let data = await ffmpeg.readFile(output);
+        if (cover && container.ext === "m4a") {
+          await ffmpeg.writeFile(COVER_FILE, cover.data);
+          if ((await ffmpeg.exec(coverMuxArgs(output, COVER_FILE, "tagged.m4a", false))) === 0) {
+            data = await ffmpeg.readFile("tagged.m4a");
+          }
+        }
+        done(data, container.mime, container.ext);
+        return;
+      }
+
       if (choice.mediaType === "audio") {
         const input = files.find((file) => file.kind === "audio")?.name ?? files[0].name;
         const bitrate = choice.bitrate ?? "128k";
@@ -161,13 +184,23 @@ export function createTranscoder(): Transcoder {
    */
   async function addCover(corsProxyUrl: string, url: string): Promise<Uint8Array | null> {
     try {
-      const buffer = await fetchStream(corsProxyUrl, url, abort.signal, () => {});
-      const jpeg = await squareJpeg(new Blob([buffer], { type: "image/jpeg" }));
-      await ffmpeg.writeFile(COVER_FILE, jpeg);
+      const cover = await fetchSquareCover(corsProxyUrl, url);
+      if (!cover) return null;
+      await ffmpeg.writeFile(COVER_FILE, cover.data);
       const code = await ffmpeg.exec(coverMuxArgs("output.mp3", COVER_FILE, "tagged.mp3"));
       if (code !== 0) return null;
       const data = await ffmpeg.readFile("tagged.mp3");
       return typeof data === "string" ? null : data;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The thumbnail as a square JPEG, or null if it cannot be fetched/decoded. */
+  async function fetchSquareCover(corsProxyUrl: string, url: string) {
+    try {
+      const buffer = await fetchStream(corsProxyUrl, url, abort.signal, () => {});
+      return await squareJpeg(new Blob([buffer], { type: "image/jpeg" }));
     } catch {
       return null;
     }
@@ -185,20 +218,20 @@ export function createTranscoder(): Transcoder {
 const COVER_FILE = "cover.jpg";
 
 /** Centre-square crop of a thumbnail, re-encoded as JPEG in the browser. */
-async function squareJpeg(source: Blob): Promise<Uint8Array> {
+async function squareJpeg(source: Blob): Promise<{ data: Uint8Array; size: number }> {
   const bitmap = await createImageBitmap(source);
   const { sx, sy, size } = coverCrop(bitmap.width, bitmap.height);
   const canvas = new OffscreenCanvas(size, size);
   canvas.getContext("2d")?.drawImage(bitmap, sx, sy, size, size, 0, 0, size, size);
   bitmap.close();
   const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 });
-  return new Uint8Array(await blob.arrayBuffer());
+  return { data: new Uint8Array(await blob.arrayBuffer()), size };
 }
 
-/** Adds a JPEG as ID3 front cover without re-encoding anything. Exported for tests. */
-export function coverMuxArgs(mp3: string, cover: string, output: string): string[] {
+/** Adds a JPEG as front cover without re-encoding anything. Exported for tests. */
+export function coverMuxArgs(input: string, cover: string, output: string, id3 = true): string[] {
   return [
-    "-i", mp3,
+    "-i", input,
     "-i", cover,
     "-map", "0:a",
     "-map", "1:v",
@@ -206,9 +239,42 @@ export function coverMuxArgs(mp3: string, cover: string, output: string): string
     "-disposition:v", "attached_pic",
     "-metadata:s:v", "title=Album cover",
     "-metadata:s:v", "comment=Cover (front)",
-    "-id3v2_version", "3",
+    ...(id3 ? ["-id3v2_version", "3"] : []),
     output,
   ];
+}
+
+/** Where YouTube's audio goes without re-encoding: Opus -> .opus (Ogg), AAC -> .m4a. */
+export function remuxContainer(ext?: string | null, acodec?: string | null) {
+  const opus = acodec ? acodec.startsWith("opus") : ext === "webm";
+  return opus
+    ? { ext: "opus", mime: "audio/ogg" }
+    : { ext: "m4a", mime: "audio/mp4" };
+}
+
+/** Stream copy with only our tags (and, for Ogg, the cover as a picture comment). */
+export function remuxArgs(input: string, output: string, tags?: Mp3Tags, picture?: string): string[] {
+  return [
+    "-i", input,
+    "-map", "0:a",
+    "-c:a", "copy",
+    "-map_metadata", "-1",
+    ...metadataArgs(tags),
+    ...(picture ? ["-metadata", `METADATA_BLOCK_PICTURE=${picture}`] : []),
+    output,
+  ];
+}
+
+function metadataArgs(tags?: Mp3Tags): string[] {
+  if (!tags) return [];
+  return (
+    [
+      ["title", tags.title],
+      ["artist", tags.artist],
+      ["album", tags.album],
+      ["track", tags.track],
+    ] as const
+  ).flatMap(([key, value]) => (value ? ["-metadata", `${key}=${value}`] : []));
 }
 
 /** FFmpeg arguments for the MP3 encode. Exported for tests. */
@@ -218,14 +284,7 @@ export function mp3Args(input: string, bitrate: string, fastEncode = false, tags
   const speed = fastEncode ? ["-compression_level", "7"] : [];
   if (!tags) return ["-i", input, "-vn", ...speed, "-b:a", bitrate, "output.mp3"];
 
-  const metadata = (
-    [
-      ["title", tags.title],
-      ["artist", tags.artist],
-      ["album", tags.album],
-      ["track", tags.track],
-    ] as const
-  ).flatMap(([key, value]) => (value ? ["-metadata", `${key}=${value}`] : []));
+  const metadata = metadataArgs(tags);
 
   return [
     "-i", input,

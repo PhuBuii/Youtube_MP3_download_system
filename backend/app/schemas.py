@@ -61,6 +61,10 @@ class StreamPart(BaseModel):
     url: HttpUrl
     ext: str | None = None
     format_id: str
+    # Source audio details, shown to the user (e.g. "Opus 152 kbps · 48 kHz").
+    acodec: str | None = None
+    abr: float | None = None
+    asr: int | None = None
 
 
 class ExtractStreamResponse(BaseModel):

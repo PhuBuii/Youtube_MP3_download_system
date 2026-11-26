@@ -53,3 +53,24 @@ test("tagged encode never maps a video stream", () => {
   assert.ok(args.includes("-compression_level"));
   assert.ok(!args.some((a) => a.startsWith("artist=")));
 });
+
+test("original quality: Opus goes to .opus, AAC to .m4a", () => {
+  assert.deepEqual({ ...exports.remuxContainer("webm", "opus") }, { ext: "opus", mime: "audio/ogg" });
+  assert.deepEqual({ ...exports.remuxContainer("m4a", "mp4a.40.2") }, { ext: "m4a", mime: "audio/mp4" });
+  assert.equal(exports.remuxContainer("webm", null).ext, "opus");
+});
+
+test("remux copies the audio bit-for-bit and only adds our tags", () => {
+  const args = [...exports.remuxArgs("audio-0.webm", "output.opus", { title: "Bài", track: "2/9" }, "QUJD")];
+  assert.equal(args[args.indexOf("-c:a") + 1], "copy");
+  assert.ok(!args.includes("-b:a"));
+  assert.equal(args[args.indexOf("-map_metadata") + 1], "-1");
+  assert.ok(args.includes("title=Bài") && args.includes("track=2/9"));
+  assert.ok(args.includes("METADATA_BLOCK_PICTURE=QUJD"));
+  assert.equal(args.at(-1), "output.opus");
+});
+
+test("cover mux for m4a has no ID3 flag", () => {
+  assert.ok(!exports.coverMuxArgs("o.m4a", "c.jpg", "t.m4a", false).includes("-id3v2_version"));
+  assert.ok(exports.coverMuxArgs("o.mp3", "c.jpg", "t.mp3").includes("-id3v2_version"));
+});

@@ -41,3 +41,16 @@ test("coverCrop takes the centred square of the 16:9 picture in hqdefault", () =
   assert.deepEqual({ ...tags.coverCrop(1280, 720) }, { sx: 280, sy: 0, size: 720 });
   assert.equal(tags.coverCrop(100, 100).size, 56);
 });
+
+test("flacPictureBase64 builds a valid front-cover FLAC picture block", () => {
+  const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]);
+  const block = Buffer.from(tags.flacPictureBase64(jpeg, 270, 270), "base64");
+  assert.equal(block.readUInt32BE(0), 3); // front cover
+  assert.equal(block.readUInt32BE(4), 10); // "image/jpeg"
+  assert.equal(block.subarray(8, 18).toString(), "image/jpeg");
+  assert.equal(block.readUInt32BE(18), 0); // no description
+  assert.equal(block.readUInt32BE(22), 270);
+  assert.equal(block.readUInt32BE(26), 270);
+  assert.equal(block.readUInt32BE(38), 4); // data length
+  assert.deepEqual([...block.subarray(42)], [...jpeg]);
+});

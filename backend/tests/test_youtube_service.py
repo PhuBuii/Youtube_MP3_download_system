@@ -195,6 +195,34 @@ class FriendlyErrorTests(unittest.TestCase):
         self.assertIn("weird failure 123", exc.detail["hint"])
 
 
+def _fmt(format_id, ext, acodec, abr, **extra):
+    return {"format_id": format_id, "ext": ext, "acodec": acodec, "vcodec": "none", "abr": abr,
+            "url": f"https://rr1.googlevideo.com/{format_id}", **extra}
+
+
+class BestAudioSelectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.service = YoutubeService(Settings())
+
+    def pick(self, formats):
+        return self.service._select_streams({"formats": formats}, "best_audio")[0]
+
+    def test_prefers_opus_even_when_aac_reports_a_higher_bitrate(self) -> None:
+        part = self.pick([_fmt("140", "m4a", "mp4a.40.2", 129.5), _fmt("251", "webm", "opus", 122.0, asr=48000)])
+        self.assertEqual(part.format_id, "251")
+        self.assertEqual(part.acodec, "opus")
+        self.assertEqual(part.abr, 122.0)
+        self.assertEqual(part.asr, 48000)
+
+    def test_skips_dynamic_range_compressed_variants(self) -> None:
+        part = self.pick([_fmt("251-drc", "webm", "opus", 140.0), _fmt("251", "webm", "opus", 130.0)])
+        self.assertEqual(part.format_id, "251")
+
+    def test_falls_back_to_best_aac_without_opus(self) -> None:
+        part = self.pick([_fmt("139", "m4a", "mp4a.40.5", 48.0), _fmt("140", "m4a", "mp4a.40.2", 129.5)])
+        self.assertEqual(part.format_id, "140")
+
+
 class StreamErrorMessageTests(unittest.TestCase):
     def test_no_formats_message_is_for_end_users(self) -> None:
         service = YoutubeService(Settings())

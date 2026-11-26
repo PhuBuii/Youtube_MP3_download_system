@@ -53,6 +53,7 @@ import { deleteFiles, loadFiles, pruneFiles, saveFile, storageUsage, type Storag
 import { fetchInChunks } from "./rangedFetch";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
 import { buildMp3Tags } from "./tags";
+import { describeSource } from "./ui";
 import { buildZip, planZipParts, uniqueNames } from "./zip";
 import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
 
@@ -107,6 +108,8 @@ type CartJob = {
   /** Position in the playlist (1-based) and its size, written as the ID3 track number. */
   trackNumber?: number;
   trackTotal?: number;
+  /** Source stream as delivered by YouTube, e.g. "Opus 152 kbps · 48 kHz". */
+  source?: string;
   /** 1-based attempt number; transient failures are retried automatically. */
   attempts?: number;
   /** Earliest time (ms) a job queued for an automatic retry may start again. */
@@ -134,6 +137,8 @@ type WorkerMessage =
   | { type: "ERROR"; error: string };
 
 const audioChoices: DownloadChoice[] = [
+  // Default: YouTube's best stream kept as-is (no second lossy encode).
+  { mediaType: "audio", keepCodec: true, label: "Chất lượng gốc (không nén lại)" },
   { mediaType: "audio", bitrate: "320k" },
   { mediaType: "audio", bitrate: "256k" },
   { mediaType: "audio", bitrate: "128k" },
@@ -176,6 +181,7 @@ const RATE_LIMIT_BASE_WAIT_MS = 15000;
 const presetChoices: DownloadChoice[] = [...audioChoices, ...videoChoices];
 
 function presetKey(choice: DownloadChoice) {
+  if (choice.keepCodec) return `${choice.mediaType}-original`;
   return `${choice.mediaType}-${choice.bitrate ?? choice.resolution ?? ""}`;
 }
 
@@ -196,7 +202,7 @@ export default function App() {
   const [activeVideo, setActiveVideo] = useState<SearchItem | null>(null);
   const [metadata, setMetadata] = useState<Metadata | null>(null);
   const [selectedChoice, setSelectedChoice] = useState<DownloadChoice>(
-    audioChoices[2],
+    audioChoices[0],
   );
   const [activeTab, setActiveTab] = useState<"audio" | "video">("audio");
   const [concurrency] = useState(() => detectRecommendedWorkers());
@@ -220,7 +226,7 @@ export default function App() {
   // Jobs restored from a previous visit wait for the user instead of starting silently.
   const [resumeHint, setResumeHint] = useState(false);
   const [defaultChoice, setDefaultChoice] = useState<DownloadChoice>(
-    audioChoices[2],
+    audioChoices[0],
   );
 
   const jobsRef = useRef<CartJob[]>([]);
@@ -698,6 +704,7 @@ export default function App() {
           : "Đã có stream URL. Đang xử lý trong Web Worker.",
         phase: job.useOriginal ? "download" : "metadata",
         progress: 4,
+        source: describeSource(stream.streams.find((part) => part.kind === "audio")),
         updatedAt: Date.now(),
       });
       if (job.useOriginal) {
@@ -1845,6 +1852,11 @@ function JobRow({
               <FormatIcon className="h-3 w-3" />
               {jobChoiceLabel(job)}
             </span>
+            {job.source ? (
+              <span className="tabular-nums" title="Luồng âm thanh YouTube cung cấp">
+                · {job.source}
+              </span>
+            ) : null}
             {job.playlistTitle ? (
               <span className="line-clamp-1 max-w-[16rem]">
                 · {job.playlistTitle}
