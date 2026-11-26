@@ -404,6 +404,27 @@ export default function App() {
     if (queueStats.done > 0) void navigator.storage?.persist?.().catch(() => false);
   }, [queueStats.done > 0]);
 
+  // Screen readers: announce finished/failed songs (not every percent).
+  const [announcement, setAnnouncement] = useState("");
+  const lastStatusRef = useRef<Map<string, JobStatus> | null>(null);
+  useEffect(() => {
+    const previous = lastStatusRef.current;
+    lastStatusRef.current = new Map(jobs.map((job) => [job.id, job.status]));
+    if (!previous) return; // first render: restored jobs are not news
+    const changed = jobs.filter(
+      (job) => (job.status === "done" || job.status === "error") && previous.get(job.id) !== job.status,
+    );
+    if (changed.length === 1) {
+      const [job] = changed;
+      setAnnouncement(
+        job.status === "done" ? `Xong: ${job.video.title}` : `Lỗi: ${job.video.title}. ${job.detail}`,
+      );
+    } else if (changed.length > 1) {
+      const done = changed.filter((job) => job.status === "done").length;
+      setAnnouncement(`Xong ${done} bài${changed.length > done ? `, ${changed.length - done} bài lỗi` : ""}.`);
+    }
+  }, [jobs]);
+
   // Progress in the tab title, so a long playlist can be followed from another tab.
   useEffect(() => {
     document.title = tabTitle({ ...queueStats, total: jobs.length }, APP_NAME);
@@ -1127,6 +1148,7 @@ export default function App() {
         triggerBrowserDownload(part.url, part.filename);
         parts.push(part);
       }
+      setAnnouncement(`File ZIP “${zip.title}” đã sẵn sàng.`);
       notifyDone(
         `“${zip.title}” đã sẵn sàng`,
         `${files.length} bài · ${formatBytes(parts.reduce((sum, part) => sum + part.size, 0))}`,
@@ -1544,7 +1566,7 @@ export default function App() {
               <p className="text-sm">
                 Còn <strong>{queueStats.queued}</strong> file chưa tải xong từ lần trước.
               </p>
-              <button onClick={startQueue} className="btn-primary h-9">
+              <button onClick={startQueue} className="btn-primary sm:h-9">
                 <Play className="h-4 w-4" />
                 Tiếp tục tải
               </button>
@@ -1622,7 +1644,7 @@ export default function App() {
           ) : null}
           {jobs.length > 0 ? (
             <>
-              <Bar value={completedPercent} />
+              <Bar value={completedPercent} label="Tiến độ cả hàng đợi" />
               <ul className="card max-h-[560px] divide-y divide-line overflow-y-auto">
                 {jobs.map((job) => (
                   <JobRow
@@ -1691,6 +1713,10 @@ export default function App() {
           </div>
         </details>
       </main>
+
+      <div aria-live="polite" role="status" className="sr-only">
+        {announcement}
+      </div>
 
       <footer className="pb-10 text-center text-xs text-muted">
         Chỉ tải nội dung bạn có quyền sử dụng.
@@ -1898,9 +1924,17 @@ function Toggle({
   );
 }
 
-function Bar({ value }: { value: number }) {
+function Bar({ value, label }: { value: number; label: string }) {
+  const now = clampProgress(value);
   return (
-    <div className="h-1.5 w-full overflow-hidden rounded-full bg-subtle">
+    <div
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={now}
+      className="h-1.5 w-full overflow-hidden rounded-full bg-subtle"
+    >
       <div
         className="h-full rounded-full bg-accent transition-[width] duration-300"
         style={{ width: `${clampProgress(value)}%` }}
@@ -2009,7 +2043,7 @@ function JobRow({
       </div>
       {active ? (
         <div className="space-y-1">
-          <Bar value={job.progress} />
+          <Bar value={job.progress} label={`Tiến độ: ${job.video.title}`} />
           <div className="flex justify-between gap-3 text-xs text-muted">
             <span className="line-clamp-1">
               {job.stage} · {phaseLabel(job.phase)}
