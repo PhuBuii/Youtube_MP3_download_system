@@ -54,3 +54,8 @@ test("flacPictureBase64 builds a valid front-cover FLAC picture block", () => {
   assert.equal(block.readUInt32BE(38), 4); // data length
   assert.deepEqual([...block.subarray(42)], [...jpeg]);
 });
+
+test("listThumbFor uses the small 320px thumbnail", () => {
+  assert.equal(tags.listThumbFor("k9QE7Wgr8rY"), "https://i.ytimg.com/vi/k9QE7Wgr8rY/mqdefault.jpg");
+  assert.equal(tags.listThumbFor("bad id!"), undefined);
+});

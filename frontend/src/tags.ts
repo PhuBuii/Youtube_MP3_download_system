@@ -86,3 +86,10 @@ export function flacPictureBase64(jpeg: Uint8Array, width: number, height: numbe
   }
   return btoa(binary);
 }
+
+/** Small list thumbnail (320x180); the full-size thumbnail can be a 1280 px image. */
+export function listThumbFor(videoId?: string | null): string | undefined {
+  return videoId && /^[\w-]{6,}$/.test(videoId)
+    ? `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`
+    : undefined;
+}

@@ -53,7 +53,7 @@ import { createTranscoder, type Transcoder } from "./transcoder";
 import { deleteFiles, loadFiles, pruneFiles, saveFile, storageUsage, type StorageUsage } from "./fileStore";
 import { fetchInChunks } from "./rangedFetch";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
-import { buildMp3Tags } from "./tags";
+import { buildMp3Tags, listThumbFor } from "./tags";
 import { APP_NAME, clearSummary, describeSource, tabTitle } from "./ui";
 import { buildZip, planZipParts, uniqueNames } from "./zip";
 import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
@@ -462,6 +462,28 @@ export default function App() {
   const completedPercent =
     jobs.length > 0 ? Math.round((queueStats.done / jobs.length) * 100) : 0;
   const queryIsPlaylist = isPlaylistUrl(query);
+
+  // "Dán": one tap to paste a YouTube link (handy on phones). Hidden where the
+  // browser cannot read the clipboard (e.g. Firefox); denial falls back to a hint.
+  const queryInputRef = useRef<HTMLInputElement>(null);
+  const canPaste = typeof navigator !== "undefined" && !!navigator.clipboard?.readText;
+  const [pasteHint, setPasteHint] = useState<string | null>(null);
+  async function pasteLink() {
+    setPasteHint(null);
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (text) setQuery(text);
+      else setPasteHint("Bộ nhớ tạm đang trống. Hãy sao chép link YouTube trước.");
+    } catch {
+      setPasteHint("Trình duyệt chưa cho đọc bộ nhớ tạm. Nhấn Ctrl+V (hoặc giữ ô nhập rồi chọn Dán).");
+    }
+    queryInputRef.current?.focus();
+  }
+  function tryExample(text: string) {
+    setQuery(text);
+    setPasteHint(null);
+    queryInputRef.current?.focus();
+  }
   const canLoadMore =
     !playlist &&
     Boolean(lastSearchQuery) &&
@@ -1266,14 +1288,23 @@ export default function App() {
             <label htmlFor="query" className="field-label">
               Đường dẫn hoặc từ khóa
             </label>
-            <input
-              id="query"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              className="field"
-              placeholder="https://www.youtube.com/playlist?list=..."
-              autoComplete="off"
-            />
+            <div className="flex gap-2">
+              <input
+                id="query"
+                ref={queryInputRef}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                className="field min-w-0 flex-1"
+                placeholder="https://www.youtube.com/playlist?list=..."
+                autoComplete="off"
+              />
+              {canPaste ? (
+                <button type="button" onClick={() => void pasteLink()} className="btn-outline h-12 shrink-0 sm:h-10">
+                  Dán
+                </button>
+              ) : null}
+            </div>
+            {pasteHint ? <p className="text-xs text-warn">{pasteHint}</p> : null}
             <p className="text-xs text-muted">
               {queryIsPlaylist
                 ? isAutoPlaylist
@@ -1495,7 +1526,7 @@ export default function App() {
               <h2 className="text-lg font-semibold">Hàng đợi</h2>
               <p className="text-sm text-muted">
                 {jobs.length === 0
-                  ? "Chưa có file nào."
+                  ? "Chưa có bài nào."
                   : `${queueStats.running} đang chạy · ${queueStats.queued} chờ · ${queueStats.done}/${jobs.length} xong${storedLabel ? ` · trình duyệt đang giữ ${storedLabel}` : ""}`}
               </p>
             </div>
@@ -1531,6 +1562,23 @@ export default function App() {
               </button>
             </div>
           </div>
+          {jobs.length === 0 ? (
+            <div className="card space-y-3 p-4 text-sm">
+              <p className="text-muted">
+                Mở playlist hoặc bài hát trên YouTube, chọn <strong className="text-fg">Chia sẻ → Sao chép đường liên kết</strong>, rồi dán vào ô phía trên. Hoặc tìm theo tên bài.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {canPaste ? (
+                  <button type="button" onClick={() => void pasteLink()} className="btn-outline">
+                    Dán link vừa sao chép
+                  </button>
+                ) : null}
+                <button type="button" onClick={() => tryExample("Phan Mạnh Quỳnh")} className="btn-outline">
+                  Thử tìm: Phan Mạnh Quỳnh
+                </button>
+              </div>
+            </div>
+          ) : null}
           {confirmClear && finishedCount > 0 ? (
             <div
               role="alertdialog"
@@ -1586,9 +1634,21 @@ export default function App() {
                 ].filter(Boolean).join(" · ");
                 return (
                   <li key={batchId} className="flex items-center gap-3 p-3">
-                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-subtle text-muted">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-md bg-subtle text-muted">
                       {zip.status === "building" ? (
                         <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : batchJobs.length >= 4 ? (
+                        <span className="grid h-full w-full grid-cols-2" aria-hidden="true">
+                          {batchJobs.slice(0, 4).map((job) => (
+                            <img
+                              key={job.id}
+                              src={listThumbFor(job.video.id) ?? job.video.thumbnail ?? ""}
+                              alt=""
+                              loading="lazy"
+                              className="h-full w-full object-cover"
+                            />
+                          ))}
+                        </span>
                       ) : (
                         <Archive className="h-4 w-4" />
                       )}
@@ -1943,6 +2003,28 @@ function Bar({ value, label }: { value: number; label: string }) {
   );
 }
 
+/** 40x40 cover from YouTube (cropped from the 16:9 thumbnail); music icon if none. */
+function JobCover({ job }: { job: CartJob }) {
+  const [failed, setFailed] = useState(false);
+  const src = listThumbFor(job.video.id) ?? job.video.thumbnail ?? undefined;
+  if (!src || failed) {
+    return (
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-subtle text-muted" aria-hidden="true">
+        {job.choice.mediaType === "audio" ? <Music2 className="h-4 w-4" /> : <Video className="h-4 w-4" />}
+      </span>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt=""
+      loading="lazy"
+      onError={() => setFailed(true)}
+      className="h-10 w-10 shrink-0 rounded-md bg-subtle object-cover"
+    />
+  );
+}
+
 function JobRow({
   job,
   onRemove,
@@ -1970,6 +2052,7 @@ function JobRow({
   return (
     <li className="space-y-2 p-3">
       <div className="flex items-start gap-3">
+        <JobCover job={job} />
         <div className="min-w-0 flex-1">
           <p className="line-clamp-1 text-sm font-medium">
             {job.filePrefix ? (
