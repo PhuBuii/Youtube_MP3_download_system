@@ -72,22 +72,22 @@ select {
     @apply block text-sm font-medium;
   }
   .field {
-    @apply h-10 w-full rounded-md border border-line bg-bg px-3 text-sm text-fg outline-none transition placeholder:text-muted focus:border-accent focus:ring-2 focus:ring-accent/20;
+    @apply h-12 sm:h-10 w-full rounded-md border border-line bg-bg px-3 text-sm text-fg outline-none transition placeholder:text-muted focus:border-accent focus:ring-2 focus:ring-accent/20;
   }
   .btn-primary {
-    @apply inline-flex h-10 items-center justify-center gap-2 rounded-md bg-primary px-4 text-sm font-medium text-primary-fg transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex h-12 sm:h-10 items-center justify-center gap-2 rounded-md bg-primary px-4 text-sm font-medium text-primary-fg transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50;
   }
   .btn-danger {
-    @apply inline-flex h-9 items-center justify-center gap-2 rounded-md bg-danger px-3 text-sm font-medium text-primary-fg transition hover:opacity-90;
+    @apply inline-flex h-11 sm:h-9 items-center justify-center gap-2 rounded-md bg-danger px-3 text-sm font-medium text-primary-fg transition hover:opacity-90;
   }
   .btn-outline {
-    @apply inline-flex h-9 items-center justify-center gap-2 rounded-md border border-line bg-card px-3 text-sm font-medium transition hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex h-11 sm:h-9 items-center justify-center gap-2 rounded-md border border-line bg-card px-3 text-sm font-medium transition hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-50;
   }
   .btn-ghost {
-    @apply inline-flex h-9 items-center justify-center gap-1.5 rounded-md px-3 text-sm font-medium transition hover:bg-subtle;
+    @apply inline-flex h-11 sm:h-9 items-center justify-center gap-1.5 rounded-md px-3 text-sm font-medium transition hover:bg-subtle;
   }
   .icon-btn {
-    @apply inline-flex h-8 w-8 items-center justify-center rounded-md border border-line text-muted transition hover:bg-subtle hover:text-fg;
+    @apply inline-flex h-11 w-11 sm:h-8 sm:w-8 items-center justify-center rounded-md border border-line text-muted transition hover:bg-subtle hover:text-fg;
   }
   .badge {
     @apply inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[11px] font-medium;
