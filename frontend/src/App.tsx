@@ -1,5 +1,6 @@
 import {
   Archive,
+  Check,
   ChevronDown,
   Download,
   FileDown,
@@ -1215,11 +1216,26 @@ export default function App() {
       <main className="mx-auto max-w-3xl space-y-8 px-4 py-10">
         <div>
           <h1 className="text-[28px] font-bold leading-tight sm:text-3xl">
-            Tải nhạc &amp; video YouTube
+            Lưu playlist YouTube, giữ nguyên chất lượng gốc
           </h1>
           <p className="mt-2 text-[15px] text-muted">
-            Dán link video, link playlist hoặc nhập từ khóa. File được chuyển
-            mã MP3/MP4 ngay trong trình duyệt của bạn.
+            Dán link playlist hoặc bài hát. Âm thanh được giữ đúng luồng tốt
+            nhất YouTube cung cấp, kèm tên bài, album và ảnh bìa.
+          </p>
+          <ul className="mt-4 grid gap-2 text-sm text-muted sm:grid-cols-3">
+            {[
+              "Không nén lại, bỏ qua bản bị nén dải động",
+              "Đủ tên bài, album, số bài, ảnh bìa",
+              "Cả playlist trong 1 file ZIP, không quảng cáo",
+            ].map((benefit) => (
+              <li key={benefit} className="flex items-start gap-2">
+                <Check className="mt-0.5 h-4 w-4 shrink-0 text-ok" aria-hidden="true" />
+                {benefit}
+              </li>
+            ))}
+          </ul>
+          <p className="mt-3 text-xs text-muted">
+            YouTube không có bản lossless; đây là chất lượng cao nhất YouTube có.
           </p>
         </div>
 
@@ -1263,6 +1279,15 @@ export default function App() {
             />
           </div>
 
+          {queryIsPlaylist ? (
+            <Toggle
+              checked={zipPlaylist}
+              onChange={setZipPlaylist}
+              title="Gộp playlist thành 1 file ZIP"
+              detail="Tải xong cả playlist mới lưu một lần thành Tên playlist.zip, thay vì từng file."
+            />
+          ) : null}
+
           <details className="group rounded-md border border-line">
             <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 text-sm font-medium">
               Tùy chọn
@@ -1274,12 +1299,6 @@ export default function App() {
                 onChange={setIsAutoPlaylist}
                 title="Tự tải cả playlist"
                 detail="Dán link playlist là tự thêm mọi video vào hàng đợi và bắt đầu tải."
-              />
-              <Toggle
-                checked={zipPlaylist}
-                onChange={setZipPlaylist}
-                title="Nén playlist thành 1 file ZIP"
-                detail="Tải xong cả playlist mới lưu một lần thành Tên playlist.zip, thay vì từng file."
               />
               <Toggle
                 checked={useOriginalFile}
