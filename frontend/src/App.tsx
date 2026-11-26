@@ -53,7 +53,7 @@ import { deleteFiles, loadFiles, pruneFiles, saveFile, storageUsage, type Storag
 import { fetchInChunks } from "./rangedFetch";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
 import { buildMp3Tags } from "./tags";
-import { describeSource } from "./ui";
+import { clearSummary, describeSource } from "./ui";
 import { buildZip, planZipParts, uniqueNames } from "./zip";
 import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
 
@@ -395,6 +395,26 @@ export default function App() {
     };
   }, [queueStats.done, jobs.length]);
   const storedLabel = storage && storage.bytes > 0 ? formatBytes(storage.bytes) : null;
+
+  // Browser storage is "best effort" by default and may be evicted under pressure
+  // (seen: jobs and files vanished together between sessions). Once files exist,
+  // ask for persistent storage; Chrome decides silently, Firefox may ask.
+  useEffect(() => {
+    if (queueStats.done > 0) void navigator.storage?.persist?.().catch(() => false);
+  }, [queueStats.done > 0]);
+
+  // "Dọn" deletes the browser copies of finished files: ask first (it cannot be undone).
+  const [confirmClear, setConfirmClear] = useState(false);
+  const clearButtonRef = useRef<HTMLButtonElement>(null);
+  const keepButtonRef = useRef<HTMLButtonElement>(null);
+  const finishedCount = jobs.length - queueStats.queued - queueStats.running;
+  useEffect(() => {
+    if (confirmClear) keepButtonRef.current?.focus();
+  }, [confirmClear]);
+  function closeClearConfirm() {
+    setConfirmClear(false);
+    window.setTimeout(() => clearButtonRef.current?.focus(), 0);
+  }
   const completedPercent =
     jobs.length > 0 ? Math.round((queueStats.done / jobs.length) * 100) : 0;
   const queryIsPlaylist = isPlaylistUrl(query);
@@ -1412,8 +1432,10 @@ export default function App() {
             </div>
             <div className="flex gap-2">
               <button
-                onClick={clearFinishedJobs}
-                disabled={jobs.length === queueStats.queued + queueStats.running}
+                ref={clearButtonRef}
+                onClick={() => setConfirmClear(true)}
+                disabled={finishedCount === 0}
+                aria-expanded={confirmClear}
                 className="btn-outline"
                 title={
                   storedLabel
@@ -1440,6 +1462,36 @@ export default function App() {
               </button>
             </div>
           </div>
+          {confirmClear && finishedCount > 0 ? (
+            <div
+              role="alertdialog"
+              aria-label="Xác nhận dọn hàng đợi"
+              aria-describedby="clear-confirm-text"
+              onKeyDown={(event) => {
+                if (event.key === "Escape") closeClearConfirm();
+              }}
+              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-danger/30 bg-danger/10 px-4 py-3"
+            >
+              <p id="clear-confirm-text" className="text-sm">
+                {clearSummary(finishedCount, storedLabel)}
+              </p>
+              <div className="flex gap-2">
+                <button ref={keepButtonRef} onClick={closeClearConfirm} className="btn-outline">
+                  Giữ lại
+                </button>
+                <button
+                  onClick={() => {
+                    clearFinishedJobs();
+                    closeClearConfirm();
+                  }}
+                  className="btn-danger"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Xóa
+                </button>
+              </div>
+            </div>
+          ) : null}
           {resumeHint && !queueEnabled && queueStats.queued > 0 ? (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-accent/30 bg-accent/10 px-4 py-3">
               <p className="text-sm">
