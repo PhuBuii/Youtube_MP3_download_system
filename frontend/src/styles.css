@@ -13,8 +13,8 @@
   --primary: 42 42 74;
   --primary-fg: 255 255 255;
   --accent: 91 91 214;
-  --ok: 22 135 94;
-  --warn: 180 110 10;
+  --ok: 18 122 84; /* #127A54: 4.9:1 on the page background (was 4.2:1) */
+  --warn: 138 83 0; /* #8A5300: 6.6:1 on white (was 4.1:1) */
   --danger: 210 50 60;
   color-scheme: light;
 }
@@ -72,7 +72,7 @@ select {
     @apply block text-sm font-medium;
   }
   .field {
-    @apply h-10 w-full rounded-md border border-line bg-bg px-3 text-sm text-fg outline-none transition placeholder:text-muted/70 focus:border-accent focus:ring-2 focus:ring-accent/20;
+    @apply h-10 w-full rounded-md border border-line bg-bg px-3 text-sm text-fg outline-none transition placeholder:text-muted focus:border-accent focus:ring-2 focus:ring-accent/20;
   }
   .btn-primary {
     @apply inline-flex h-10 items-center justify-center gap-2 rounded-md bg-primary px-4 text-sm font-medium text-primary-fg transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50;
