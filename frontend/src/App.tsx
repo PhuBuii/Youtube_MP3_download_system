@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import {
   FormEvent,
+  KeyboardEvent,
   useEffect,
   useMemo,
   useRef,
@@ -55,6 +56,17 @@ import { fetchInChunks } from "./rangedFetch";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
 import { buildMp3Tags, listThumbFor } from "./tags";
 import { APP_NAME, clearSummary, describeSource, tabTitle } from "./ui";
+import {
+  QUALITY_STORAGE_KEY,
+  TIERS,
+  choiceFor,
+  isOpusChoice,
+  parseSavedPreference,
+  presetKey,
+  tierInfo,
+  type QualityPreference,
+  type Tier,
+} from "./tiers";
 import { buildZip, planZipParts, uniqueNames } from "./zip";
 import { formatDuration, isPlaylistUrl, safeFilename } from "./utils";
 
@@ -183,9 +195,23 @@ const RATE_LIMIT_BASE_WAIT_MS = 15000;
 
 const presetChoices: DownloadChoice[] = [...audioChoices, ...videoChoices];
 
-function presetKey(choice: DownloadChoice) {
-  if (choice.keepCodec) return `${choice.mediaType}-original${choice.codec ? `-${choice.codec}` : ""}`;
-  return `${choice.mediaType}-${choice.bitrate ?? choice.resolution ?? ""}`;
+function loadQualityPref(): QualityPreference | null {
+  try {
+    return parseSavedPreference(
+      window.localStorage.getItem(QUALITY_STORAGE_KEY),
+      presetChoices.map(presetKey),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function saveQualityPref(pref: QualityPreference) {
+  try {
+    window.localStorage.setItem(QUALITY_STORAGE_KEY, JSON.stringify(pref));
+  } catch {
+    // private mode / blocked storage: the choice simply is not remembered
+  }
 }
 
 export default function App() {
@@ -228,9 +254,30 @@ export default function App() {
   const [filesRestored, setFilesRestored] = useState(false);
   // Jobs restored from a previous visit wait for the user instead of starting silently.
   const [resumeHint, setResumeHint] = useState(false);
-  const [defaultChoice, setDefaultChoice] = useState<DownloadChoice>(
-    audioChoices[0],
+  // First visit (nothing saved): the 3-tier picker replaces the format select.
+  const [qualityPref, setQualityPref] = useState<QualityPreference | null>(() => loadQualityPref());
+  const [pickerOpen, setPickerOpen] = useState(() => qualityPref === null);
+  const [tierNotice, setTierNotice] = useState<string | null>(null);
+  const [defaultChoice, setDefaultChoice] = useState<DownloadChoice>(() =>
+    choiceFor(qualityPref, presetChoices),
   );
+
+  function applyTier(tier: Tier, close: boolean) {
+    // Custom keeps the format already in use; he/basic have a fixed one.
+    const pref: QualityPreference =
+      tier === "custom" ? { tier, presetKey: presetKey(defaultChoice) } : { tier };
+    setQualityPref(pref);
+    saveQualityPref(pref);
+    setDefaultChoice(choiceFor(pref, presetChoices));
+    setTierNotice(null);
+    if (tier !== "custom") {
+      // Format tweaks belong to "Khác"; the fixed tiers always use the plain preset.
+      setManualPick(false);
+      setUseOriginalFile(false);
+      setFastEncode(false);
+    }
+    if (close) setPickerOpen(false);
+  }
 
   const jobsRef = useRef<CartJob[]>([]);
   const runningRef = useRef(new Set<string>());
@@ -523,6 +570,11 @@ export default function App() {
     }
 
     setError(null);
+    // No level chosen yet: download as HE (defaultChoice already is), remember it, say so.
+    if (!qualityPref) {
+      applyTier("he", true);
+      setTierNotice("Đang dùng mức Cao cấp (Gốc AAC .m4a). Bấm Đổi để chọn mức khác.");
+    }
     setIsSearching(true);
     const nextQuery = query.trim();
     const isPlaylist = isPlaylistUrl(nextQuery);
@@ -1265,8 +1317,8 @@ export default function App() {
             Lưu playlist YouTube, giữ nguyên chất lượng gốc
           </h1>
           <p className="mt-2 text-[15px] text-muted">
-            Dán link playlist hoặc bài hát. Âm thanh được giữ đúng luồng tốt
-            nhất YouTube cung cấp, kèm tên bài, album và ảnh bìa.
+            Dán link playlist hoặc bài hát. Ở mức Cao cấp, âm thanh giữ đúng
+            luồng gốc YouTube cung cấp, kèm tên bài, album và ảnh bìa.
           </p>
           <ul className="mt-4 grid gap-2 text-sm text-muted sm:grid-cols-3">
             {[
@@ -1318,21 +1370,63 @@ export default function App() {
             </p>
           </div>
 
-          <div className="space-y-1.5">
-            <label htmlFor="format" className="field-label">
-              Định dạng
-            </label>
-            <PresetSelect
-              id="format"
-              value={defaultChoice}
-              manual={manualPick}
-              onChange={(choice) => {
-                setManualPick(false);
-                setDefaultChoice(choice);
-              }}
-              onManual={() => setManualPick(true)}
+          {pickerOpen ? (
+            <QualityPicker
+              current={qualityPref?.tier ?? null}
+              onSelect={(tier) => applyTier(tier, false)}
+              onConfirm={(tier) => applyTier(tier, true)}
             />
-          </div>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-3 text-sm">
+                <p className="min-w-0">
+                  <span className="text-muted">Mức: </span>
+                  <span className="font-medium">{tierInfo(qualityPref?.tier ?? "he").name}</span>
+                  {qualityPref?.tier !== "custom" ? (
+                    <span className="text-muted"> · {tierInfo(qualityPref?.tier ?? "he").format}</span>
+                  ) : null}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setPickerOpen(true)}
+                  className="btn-ghost shrink-0"
+                  aria-label="Đổi mức chất lượng"
+                >
+                  Đổi
+                </button>
+              </div>
+              {tierNotice ? (
+                <p className="text-xs text-muted" role="status">
+                  {tierNotice}
+                </p>
+              ) : null}
+              {qualityPref?.tier === "custom" ? (
+                <>
+                  <label htmlFor="format" className="field-label">
+                    Định dạng
+                  </label>
+                  <PresetSelect
+                    id="format"
+                    value={defaultChoice}
+                    manual={manualPick}
+                    onChange={(choice) => {
+                      setManualPick(false);
+                      setDefaultChoice(choice);
+                      const pref: QualityPreference = { tier: "custom", presetKey: presetKey(choice) };
+                      setQualityPref(pref);
+                      saveQualityPref(pref);
+                    }}
+                    onManual={() => setManualPick(true)}
+                  />
+                  {isOpusChoice(defaultChoice) && !manualPick ? (
+                    <p className="text-xs text-warn">
+                      File .opus không phát được trên Walkman/iPhone/Apple Music. Dùng các máy đó, chọn “Gốc AAC .m4a”.
+                    </p>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
+          )}
 
           {queryIsPlaylist ? (
             <Toggle
@@ -1355,6 +1449,8 @@ export default function App() {
                 title="Tự tải cả playlist"
                 detail="Dán link playlist là tự thêm mọi video vào hàng đợi và bắt đầu tải."
               />
+              {qualityPref?.tier === "custom" ? (
+              <>
               <Toggle
                 checked={useOriginalFile}
                 onChange={setUseOriginalFile}
@@ -1373,6 +1469,12 @@ export default function App() {
                 title="Chọn chất lượng thủ công"
                 detail="Xem danh sách stream thật (bitrate, độ phân giải, dung lượng) trước khi thêm."
               />
+              </>
+              ) : (
+                <p className="text-xs text-muted">
+                  Muốn chỉnh định dạng, tải file gốc hoặc chọn thủ công, chọn mức “Khác”.
+                </p>
+              )}
             </div>
           </details>
 
@@ -1902,6 +2004,75 @@ export default function App() {
 }
 
 const MANUAL_VALUE = "manual";
+
+/**
+ * First-visit quality picker: 3 cards as one radio group. Arrow keys move the
+ * choice (saved, picker stays open); click, Enter or Space confirms and closes it.
+ */
+function QualityPicker({
+  current,
+  onSelect,
+  onConfirm,
+}: {
+  current: Tier | null;
+  onSelect: (tier: Tier) => void;
+  onConfirm: (tier: Tier) => void;
+}) {
+  const refs = useRef<(HTMLButtonElement | null)[]>([]);
+  const focusIndex = Math.max(0, TIERS.findIndex((t) => t.id === current));
+
+  function onKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const step =
+      event.key === "ArrowRight" || event.key === "ArrowDown"
+        ? 1
+        : event.key === "ArrowLeft" || event.key === "ArrowUp"
+          ? -1
+          : 0;
+    if (step === 0) return;
+    event.preventDefault();
+    const next = (index + step + TIERS.length) % TIERS.length;
+    refs.current[next]?.focus();
+    onSelect(TIERS[next].id);
+  }
+
+  return (
+    <div className="space-y-2">
+      <p id="tier-heading" className="field-label">
+        Bạn muốn tải ở mức nào?
+      </p>
+      <div role="radiogroup" aria-labelledby="tier-heading" className="grid gap-2 sm:grid-cols-3">
+        {TIERS.map((tier, index) => {
+          const checked = tier.id === current;
+          return (
+            <button
+              key={tier.id}
+              ref={(el) => {
+                refs.current[index] = el;
+              }}
+              type="button"
+              role="radio"
+              aria-checked={checked}
+              tabIndex={index === focusIndex ? 0 : -1}
+              onClick={() => onConfirm(tier.id)}
+              onKeyDown={(event) => onKeyDown(event, index)}
+              className={`flex flex-col items-start gap-1 rounded-md border p-3 text-left transition hover:bg-subtle ${
+                checked ? "border-accent ring-2 ring-accent/30" : "border-line"
+              }`}
+            >
+              <span className="flex w-full items-center justify-between gap-2">
+                <span className="text-sm font-semibold">{tier.name}</span>
+                {checked ? <Check className="h-4 w-4 text-accent" aria-hidden="true" /> : null}
+              </span>
+              <span className="text-xs font-medium">{tier.format}</span>
+              <span className="text-xs leading-5 text-muted">{tier.benefit}</span>
+              <span className="mt-auto text-[11px] text-muted">{tier.size}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 function PresetSelect({
   id,
