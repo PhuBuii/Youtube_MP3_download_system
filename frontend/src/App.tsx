@@ -63,6 +63,7 @@ import {
   TIERS,
   choiceFor,
   isOpusChoice,
+  jobKey,
   parseSavedPreference,
   presetKey,
   tierInfo,
@@ -248,6 +249,8 @@ export default function App() {
   );
   const [isCheckingDiagnostics, setIsCheckingDiagnostics] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Neutral one-line info (not an error), e.g. "already in the queue".
+  const [notice, setNotice] = useState<string | null>(null);
   const [playlist, setPlaylist] = useState<PlaylistInfo | null>(null);
   const [isAutoPlaylist, setIsAutoPlaylist] = useState(true);
   const [zipPlaylist, setZipPlaylist] = useState(true);
@@ -693,8 +696,7 @@ export default function App() {
   async function handleDownloadClick(video: SearchItem) {
     setError(null);
     if (!manualPick) {
-      addJob(video, defaultChoice, useOriginalFile);
-      startQueue();
+      if (addJob(video, defaultChoice, useOriginalFile)) startQueue();
       return;
     }
 
@@ -716,24 +718,38 @@ export default function App() {
     }
   }
 
+  /** Keys of jobs waiting, running or done; failed/cancelled ones may be added again. */
+  function activeJobKeys() {
+    return new Set(
+      jobsRef.current
+        .filter((job) => job.status !== "error" && job.status !== "cancelled")
+        .map((job) => jobKey(job.video.id, job.choice, job.useOriginal)),
+    );
+  }
+
+  /** Adds the job unless the same song in the same format is already there. */
   function addJob(
     video: SearchItem,
     choice: DownloadChoice,
     useOriginal = useOriginalFile,
-  ) {
+  ): boolean {
+    if (activeJobKeys().has(jobKey(video.id, choice, useOriginal))) {
+      setNotice(`“${video.title}” đã có trong hàng đợi với định dạng này.`);
+      return false;
+    }
     const job = makeJob(video, choice, useOriginal);
+    // Keep the ref in step so a quick second click is caught before React re-renders.
+    jobsRef.current = [...jobsRef.current, job];
     setJobs((current) => [...current, job]);
+    setNotice(null);
+    return true;
   }
 
   /** Queue every video of a playlist and start processing right away. */
   function enqueuePlaylist(info: PlaylistInfo, choice: DownloadChoice) {
     const width = Math.max(2, String(info.entries.length).length);
     const batchId = `${info.id}-${Date.now()}`;
-    const active = new Set(
-      jobsRef.current
-        .filter((job) => job.status !== "error" && job.status !== "cancelled")
-        .map((job) => `${job.video.id}|${presetKey(job.choice)}`),
-    );
+    const active = activeJobKeys();
     const newJobs = info.entries
       .map((video, index) =>
         makeJob(video, choice, useOriginalFile, {
@@ -745,7 +761,7 @@ export default function App() {
           zipBatch: zipPlaylist,
         }),
       )
-      .filter((job) => !active.has(`${job.video.id}|${presetKey(job.choice)}`));
+      .filter((job) => !active.has(jobKey(job.video.id, job.choice, job.useOriginal)));
 
     if (newJobs.length === 0) {
       setError("Toàn bộ video trong playlist đã có trong hàng đợi.");
@@ -1626,6 +1642,22 @@ export default function App() {
             {error}
           </div>
         )}
+        {notice && (
+          <div
+            role="status"
+            className="flex items-start justify-between gap-3 rounded-md border border-accent/30 bg-accent/10 px-4 py-3 text-sm"
+          >
+            <span>{notice}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="icon-btn shrink-0 border-transparent"
+              aria-label="Đóng thông báo"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
 
         {playlist ? (
           <section className="card flex flex-col gap-4 p-4 sm:flex-row sm:items-center">
@@ -2124,9 +2156,9 @@ export default function App() {
               <button
                 disabled={!metadata}
                 onClick={() => {
-                  addJob(activeVideo, selectedChoice, useOriginalFile);
+                  const added = addJob(activeVideo, selectedChoice, useOriginalFile);
                   setActiveVideo(null);
-                  startQueue();
+                  if (added) startQueue();
                 }}
                 className="btn-primary w-full"
               >

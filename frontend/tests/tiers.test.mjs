@@ -63,3 +63,16 @@ test("isOpusChoice flags the original stream that Walkman and Apple cannot play"
   assert.equal(tiers.isOpusChoice(choices[1]), false);
   assert.equal(tiers.isOpusChoice(choices[2]), false);
 });
+
+test("jobKey: same song + same format collide, any difference does not", () => {
+  const k = (id, choice, orig) => tiers.jobKey(id, choice, orig);
+  assert.equal(k("abc", choices[2]), k("abc", { mediaType: "audio", bitrate: "320k" }));
+  assert.notEqual(k("abc", choices[2]), k("abc", choices[3]), "other bitrate");
+  assert.notEqual(k("abc", choices[2]), k("xyz", choices[2]), "other song");
+  assert.notEqual(k("abc", choices[1]), k("abc", choices[1], true), "original file vs processed");
+  assert.notEqual(
+    k("abc", { mediaType: "audio", formatId: "251" }),
+    k("abc", { mediaType: "audio", formatId: "140" }),
+    "hand-picked streams by format id",
+  );
+});

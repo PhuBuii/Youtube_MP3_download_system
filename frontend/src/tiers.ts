@@ -85,3 +85,12 @@ export function choiceFor(pref: QualityPreference | null, choices: DownloadChoic
 export function isOpusChoice(choice: DownloadChoice): boolean {
   return Boolean(choice.keepCodec && !choice.codec && choice.mediaType === "audio");
 }
+
+/**
+ * Same song in the same format = same job. A stream picked by hand counts by its
+ * format id; "Tải file gốc" is a different file from the processed one.
+ */
+export function jobKey(videoId: string, choice: DownloadChoice, useOriginal = false): string {
+  const format = choice.formatId ? `${choice.mediaType}-f${choice.formatId}` : presetKey(choice);
+  return `${videoId}|${format}${useOriginal ? "|original" : ""}`;
+}
