@@ -15,6 +15,9 @@ export type PlaylistInfo = {
   thumbnail?: string | null;
   total: number;
   skipped: number;
+  /** Backend fetched only the first playlist_max_items entries. */
+  truncated?: boolean;
+  total_available?: number | null;
   entries: SearchItem[];
 };
 

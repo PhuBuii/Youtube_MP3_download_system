@@ -34,3 +34,17 @@ test("describeSource names the real codec, bitrate and sample rate", () => {
   assert.equal(ui.describeSource({ acodec: "mp4a.40.2", abr: 129.5, asr: 44100 }), "AAC 130 kbps · 44.1 kHz");
   assert.equal(ui.describeSource({ acodec: null }), undefined);
 });
+
+test("truncationNotice says how many of how many were fetched", () => {
+  assert.equal(ui.truncationNotice({ truncated: true, total_available: 412, total: 297, skipped: 3 }), "Chỉ lấy 300/412 bài đầu của playlist.");
+  assert.equal(ui.truncationNotice({ truncated: true, total_available: null, total: 300 }), "Chỉ lấy 300 bài đầu; playlist có thể còn bài sau đó.");
+  assert.equal(ui.truncationNotice({ truncated: false, total_available: 58, total: 58 }), undefined);
+  assert.equal(ui.truncationNotice({ total: 10 }), undefined, "older backend without the flag");
+});
+
+test("storageFullMessage names the space held and the way out", () => {
+  const text = ui.storageFullMessage("1.2 GB");
+  assert.ok(text.includes("đang giữ 1.2 GB"));
+  assert.ok(text.includes("Dọn"));
+  assert.ok(!ui.storageFullMessage(null).includes("đang giữ"));
+});

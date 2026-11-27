@@ -30,3 +30,18 @@ export function describeSource(part?: { acodec?: string | null; abr?: number | n
   if (part.asr) bits.push(`${Math.round(part.asr / 100) / 10} kHz`);
   return bits.join(" · ");
 }
+
+/** Shown on the playlist card when the backend fetched only the first N entries. */
+export function truncationNotice(info: { truncated?: boolean; total_available?: number | null; total: number; skipped?: number }): string | undefined {
+  if (!info.truncated) return undefined;
+  const fetched = info.total + (info.skipped ?? 0);
+  return info.total_available
+    ? `Chỉ lấy ${fetched}/${info.total_available} bài đầu của playlist.`
+    : `Chỉ lấy ${fetched} bài đầu; playlist có thể còn bài sau đó.`;
+}
+
+/** One-time warning when the browser refused to keep a finished file. */
+export function storageFullMessage(storedLabel?: string | null): string {
+  const held = storedLabel ? ` (đang giữ ${storedLabel})` : "";
+  return `Bộ nhớ trình duyệt đã đầy${held}. File mới vẫn tải về máy nhưng không được giữ lại trong trình duyệt: tải lại trang sẽ mất bản sao này. Bấm Dọn để giải phóng chỗ.`;
+}

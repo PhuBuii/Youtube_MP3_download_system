@@ -57,7 +57,14 @@ import { fetchInChunks } from "./rangedFetch";
 import { MAX_RECONNECTS, NetworkLostError, retryNow, withReconnect } from "./reconnect";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
 import { buildMp3Tags, listThumbFor } from "./tags";
-import { APP_NAME, clearSummary, describeSource, tabTitle } from "./ui";
+import {
+  APP_NAME,
+  clearSummary,
+  describeSource,
+  storageFullMessage,
+  tabTitle,
+  truncationNotice,
+} from "./ui";
 import {
   QUALITY_STORAGE_KEY,
   TIERS,
@@ -249,6 +256,18 @@ export default function App() {
   );
   const [isCheckingDiagnostics, setIsCheckingDiagnostics] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The browser refused to keep a finished file (quota): warn once per visit.
+  const [storageFull, setStorageFull] = useState(false);
+  const storageFullWarnedRef = useRef(false);
+
+  function keepFile(id: string, blob: Blob) {
+    void saveFile(id, blob).then((saved) => {
+      if (saved || storageFullWarnedRef.current) return;
+      storageFullWarnedRef.current = true;
+      setStorageFull(true);
+    });
+  }
+
   // Neutral one-line info (not an error), e.g. "already in the queue".
   const [notice, setNotice] = useState<string | null>(null);
   const [playlist, setPlaylist] = useState<PlaylistInfo | null>(null);
@@ -1044,7 +1063,7 @@ export default function App() {
         if (message.type === "DONE") {
           const blob = new Blob([message.buffer], { type: message.mimeType });
           const objectUrl = URL.createObjectURL(blob);
-          void saveFile(job.id, blob);
+          keepFile(job.id, blob);
           const filename = safeFilename(
             `${job.filePrefix ?? ""}${stream.title || job.video.title}`,
             message.extension,
@@ -1134,7 +1153,7 @@ export default function App() {
         extension,
       );
       const objectUrl = URL.createObjectURL(blob);
-      void saveFile(job.id, blob);
+      keepFile(job.id, blob);
       if (!job.zipBatch) triggerBrowserDownload(objectUrl, filename);
       updateJob(job.id, {
         status: "done",
@@ -1682,6 +1701,9 @@ export default function App() {
                   ? ` · bỏ qua ${playlist.skipped} video riêng tư/đã xóa`
                   : ""}
               </p>
+              {truncationNotice(playlist) ? (
+                <p className="mt-1 text-sm text-warn">{truncationNotice(playlist)}</p>
+              ) : null}
             </div>
             <button
               onClick={() => {
@@ -1881,6 +1903,31 @@ export default function App() {
                   Thử ngay
                 </button>
               ) : null}
+            </div>
+          ) : null}
+          {storageFull ? (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-warn/30 bg-warn/10 px-4 py-3 text-sm text-warn"
+            >
+              <p className="min-w-0 flex-1">{storageFullMessage(storedLabel)}</p>
+              <div className="flex gap-2">
+                {finishedCount > 0 ? (
+                  <button
+                    onClick={() => {
+                      setStorageFull(false);
+                      setConfirmClear(true);
+                    }}
+                    className="btn-outline"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    Dọn
+                  </button>
+                ) : null}
+                <button onClick={() => setStorageFull(false)} className="btn-ghost">
+                  Đã hiểu
+                </button>
+              </div>
             </div>
           ) : null}
           {resumeHint && !queueEnabled && queueStats.queued > 0 ? (

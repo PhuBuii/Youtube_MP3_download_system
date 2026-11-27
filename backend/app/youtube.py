@@ -92,6 +92,12 @@ class YoutubeService:
         if not entries:
             raise ValueError("Playlist trống hoặc toàn bộ video đều riêng tư/đã bị xóa.")
 
+        # playlist_count is YouTube's own total (absent for some mixes); without it,
+        # a full page of max_items entries means there were probably more.
+        count = info.get("playlist_count")
+        total_available = count if isinstance(count, int) and count > 0 else None
+        truncated = total_available > max_items if total_available else len(raw_entries) >= max_items
+
         return PlaylistResponse(
             id=info.get("id") or list_id,
             url=info.get("webpage_url") or target,
@@ -100,6 +106,8 @@ class YoutubeService:
             thumbnail=_best_thumbnail(info) or entries[0].thumbnail,
             total=len(entries),
             skipped=len(raw_entries) - len(entries),
+            truncated=truncated,
+            total_available=total_available,
             entries=entries,
         )
 

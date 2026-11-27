@@ -22,6 +22,9 @@ class PlaylistResponse(BaseModel):
     thumbnail: str | None = None
     total: int
     skipped: int = 0
+    # Only the first playlist_max_items entries are fetched; tell the user when more exist.
+    truncated: bool = False
+    total_available: int | None = None
     entries: list[SearchItem]
 
 

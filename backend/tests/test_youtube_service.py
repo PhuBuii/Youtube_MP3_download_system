@@ -166,6 +166,48 @@ class PlaylistServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e.id for e in result.entries], ["a1", "c3"])
         self.assertEqual(result.entries[0].url, "https://www.youtube.com/watch?v=a1")
         self.assertEqual(result.skipped, 4)
+        self.assertFalse(result.truncated)
+
+    async def _playlist_with(self, fake_info, max_items):
+        from unittest.mock import patch
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, target, download=False):
+                end = self.opts["playlistend"]
+                return {**fake_info, "entries": fake_info["entries"][:end]}
+
+        settings = Settings()
+        settings.playlist_max_items = max_items
+        with patch("app.youtube.YoutubeDL", FakeYDL):
+            return await YoutubeService(settings).playlist("https://www.youtube.com/playlist?list=PLbig")
+
+    async def test_reports_truncation_with_youtube_total(self) -> None:
+        entries = [{"id": f"v{i:03d}", "title": f"Song {i}"} for i in range(5)]
+        result = await self._playlist_with({"id": "PLbig", "playlist_count": 412, "entries": entries}, 3)
+        self.assertEqual(len(result.entries), 3)
+        self.assertTrue(result.truncated)
+        self.assertEqual(result.total_available, 412)
+
+    async def test_full_page_without_total_counts_as_truncated(self) -> None:
+        entries = [{"id": f"v{i:03d}", "title": f"Song {i}"} for i in range(5)]
+        result = await self._playlist_with({"id": "PLbig", "entries": entries}, 3)
+        self.assertTrue(result.truncated)
+        self.assertIsNone(result.total_available)
+
+    async def test_small_playlist_is_not_truncated(self) -> None:
+        entries = [{"id": f"v{i:03d}", "title": f"Song {i}"} for i in range(2)]
+        result = await self._playlist_with({"id": "PLbig", "playlist_count": 2, "entries": entries}, 3)
+        self.assertFalse(result.truncated)
+        self.assertEqual(result.total_available, 2)
 
 
 class FriendlyErrorTests(unittest.TestCase):
