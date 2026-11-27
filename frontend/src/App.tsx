@@ -2039,6 +2039,9 @@ export default function App() {
               </ul>
             </>
           ) : null}
+          {queueStats.done > 0 || Object.values(zips).some((zip) => zip.status === "ready") ? (
+            <CopyGuide />
+          ) : null}
         </section>
 
         <details className="group card">
@@ -2221,6 +2224,58 @@ export default function App() {
 }
 
 const MANUAL_VALUE = "manual";
+
+/** After the first finished file: where it is and how to get it onto a player. */
+function CopyGuide() {
+  return (
+    <details className="group card">
+      <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-sm font-medium">
+        Cách chép vào Walkman / điện thoại
+        <ChevronDown className="h-4 w-4 text-muted transition group-open:rotate-180" />
+      </summary>
+      <div className="space-y-4 border-t border-line px-4 py-4 text-sm leading-6">
+        <p className="text-muted">
+          File nằm trong thư mục <strong className="text-fg">Tải về (Downloads)</strong> của trình
+          duyệt. Trên Chrome/Edge bấm <kbd>Ctrl</kbd>+<kbd>J</kbd> để xem danh sách đã tải. Playlist
+          là 1 file .zip: giải nén trước khi chép (chuột phải → Giải nén tất cả).
+        </p>
+        <div>
+          <h3 className="font-semibold">Sony Walkman</h3>
+          <ol className="mt-1 list-decimal space-y-1 pl-5 text-muted">
+            <li>Cắm Walkman vào máy tính bằng cáp USB.</li>
+            <li>
+              Cách 1: mở <strong className="text-fg">Music Center for PC</strong>, thêm thư mục nhạc rồi
+              chuyển sang Walkman.
+            </li>
+            <li>
+              Cách 2: mở Walkman trong File Explorer, kéo thư mục nhạc vào thư mục{" "}
+              <strong className="text-fg">MUSIC</strong>.
+            </li>
+            <li>Ngắt kết nối an toàn rồi rút cáp; Walkman tự cập nhật thư viện.</li>
+          </ol>
+          <p className="mt-1 text-warn">
+            Walkman không phát file .opus. Dùng mức Cao cấp (.m4a) hoặc MP3.
+          </p>
+        </div>
+        <div>
+          <h3 className="font-semibold">iPhone</h3>
+          <p className="mt-1 text-muted">
+            Mở file .zip trong app <strong className="text-fg">Tệp</strong> để giải nén, nghe ngay
+            trong app Tệp. Muốn đưa vào Apple Music thì đồng bộ từ máy tính (Finder trên Mac, app Apple
+            Devices hoặc iTunes trên Windows); Apple Music chỉ nhận .m4a (AAC) hoặc MP3, không nhận .opus.
+          </p>
+        </div>
+        <div>
+          <h3 className="font-semibold">Android</h3>
+          <p className="mt-1 text-muted">
+            Chép thư mục vào bộ nhớ máy (thư mục Music) qua cáp USB, hoặc giải nén bằng app quản lý
+            tệp trên máy. Phát bằng app nhạc bất kỳ; Android phát được cả .m4a, .mp3 và .opus.
+          </p>
+        </div>
+      </div>
+    </details>
+  );
+}
 
 /**
  * First-visit quality picker: 3 cards as one radio group. Arrow keys move the
