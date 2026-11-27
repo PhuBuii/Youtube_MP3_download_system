@@ -7,6 +7,7 @@
 // It keeps the old worker message protocol so the queue code did not need to change.
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 
+import { MAX_RECONNECTS, withReconnect } from "./reconnect";
 import { fetchInChunks } from "./rangedFetch";
 import { coverCrop, flacPictureBase64, type Mp3Tags } from "./tags";
 import type { DownloadChoice, StreamPart } from "./types";
@@ -34,9 +35,12 @@ export type TranscoderMessage =
       stage?: string;
       phase?: ProgressStage;
       detail?: string;
+      /** Set while waiting out a lost connection; absent once data flows again. */
+      reconnect?: { attempt: number; delayMs: number };
     }
   | { type: "DONE"; buffer: ArrayBuffer; mimeType: string; extension: string }
-  | { type: "ERROR"; error: string };
+  /** networkLost: every reconnect failed, so a fallback download would fail too. */
+  | { type: "ERROR"; error: string; networkLost?: boolean };
 
 export type Transcoder = {
   onmessage: ((event: { data: TranscoderMessage }) => void) | null;
@@ -74,6 +78,17 @@ export function createTranscoder(): Transcoder {
     emit({ type: "PROGRESS", stage, progress: Math.round(value), phase, detail });
   }
 
+  function reconnecting(value: number, attempt: number, delayMs: number) {
+    emit({
+      type: "PROGRESS",
+      stage: "Mất kết nối",
+      progress: Math.round(value),
+      phase: "download",
+      detail: `Mất kết nối – thử lại ${attempt}/${MAX_RECONNECTS} sau ${Math.round(delayMs / 1000)}s. Phần đã tải được giữ lại.`,
+      reconnect: { attempt, delayMs },
+    });
+  }
+
   async function ensureLoaded() {
     if (loaded) return;
     progress("Đang khởi động bộ chuyển đổi", 1, "init", "Lần đầu mất vài giây để tải bộ chuyển đổi (~32 MB), các lần sau nhanh hơn.");
@@ -108,9 +123,17 @@ export function createTranscoder(): Transcoder {
         streams.map(async (stream, index) => {
           const extension = stream.ext || (stream.kind === "video" ? "mp4" : "m4a");
           const name = `${stream.kind}-${index}.${extension}`;
-          const buffer = await fetchStream(corsProxyUrl, stream.url, abort.signal, (value) => {
-            progress("Đang tải", Math.min(48, 8 + value * 0.4), "download", `Đã tải ${Math.round(value)}% ${stream.kind === "audio" ? "âm thanh" : "hình"}.`);
-          });
+          let last = 0;
+          const buffer = await fetchStream(
+            corsProxyUrl,
+            stream.url,
+            abort.signal,
+            (value) => {
+              last = value;
+              progress("Đang tải", Math.min(48, 8 + value * 0.4), "download", `Đã tải ${Math.round(value)}% ${stream.kind === "audio" ? "âm thanh" : "hình"}.`);
+            },
+            (attempt, delayMs) => reconnecting(Math.min(48, 8 + last * 0.4), attempt, delayMs),
+          );
           progress("Đang chuẩn bị file", 49, "write", "Đang chuẩn bị file để xử lý.");
           await ffmpeg.writeFile(name, new Uint8Array(buffer));
           return { ...stream, name };
@@ -177,7 +200,11 @@ export function createTranscoder(): Transcoder {
       // A crashed wasm module rejects with a plain string (e.g. "RuntimeError: ...").
       const message =
         error instanceof Error ? error.message : typeof error === "string" && error ? error : "Chuyển mã thất bại.";
-      emit({ type: "ERROR", error: message });
+      emit({
+        type: "ERROR",
+        error: message,
+        networkLost: error instanceof Error && error.name === "NetworkLostError",
+      });
     }
   }
 
@@ -204,7 +231,9 @@ export function createTranscoder(): Transcoder {
   /** The thumbnail as a square JPEG, or null if it cannot be fetched/decoded. */
   async function fetchSquareCover(corsProxyUrl: string, url: string) {
     try {
-      const buffer = await fetchStream(corsProxyUrl, url, abort.signal, () => {});
+      const buffer = await fetchStream(corsProxyUrl, url, abort.signal, () => {}, (attempt, delayMs) =>
+        reconnecting(98, attempt, delayMs),
+      );
       return await squareJpeg(new Blob([buffer], { type: "image/jpeg" }));
     } catch {
       return null;
@@ -336,6 +365,7 @@ async function fetchStream(
   streamUrl: string,
   signal: AbortSignal,
   onProgress: (progress: number) => void,
+  onReconnect: (attempt: number, delayMs: number) => void,
 ): Promise<ArrayBuffer> {
   const proxied = `${corsProxyUrl.replace(/\/$/, "")}/?url=${encodeURIComponent(streamUrl)}`;
   // Range chunks: a plain GET of the whole stream is throttled by YouTube (~32 KB/s).
@@ -343,6 +373,8 @@ async function fetchStream(
     signal,
     idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
     onProgress,
+    // Lost connection: wait and resume from the last byte (up to 10 tries).
+    retry: (fn) => withReconnect(fn, { signal, onAttempt: onReconnect }),
   });
   const merged = new Uint8Array(size);
   let offset = 0;

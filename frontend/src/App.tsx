@@ -16,6 +16,7 @@ import {
   Sun,
   Trash2,
   Video,
+  WifiOff,
   X,
 } from "lucide-react";
 import {
@@ -53,6 +54,7 @@ import type {
 import { createTranscoder, type Transcoder } from "./transcoder";
 import { deleteFiles, loadFiles, pruneFiles, saveFile, storageUsage, type StorageUsage } from "./fileStore";
 import { fetchInChunks } from "./rangedFetch";
+import { MAX_RECONNECTS, NetworkLostError, retryNow, withReconnect } from "./reconnect";
 import { MAX_JOB_ATTEMPTS, isRetryable, retryDelayMs } from "./retry";
 import { buildMp3Tags, listThumbFor } from "./tags";
 import { APP_NAME, clearSummary, describeSource, tabTitle } from "./ui";
@@ -145,9 +147,10 @@ type WorkerMessage =
       stage?: string;
       phase?: ProgressPhase;
       detail?: string;
+      reconnect?: { attempt: number; delayMs: number };
     }
   | { type: "DONE"; buffer: ArrayBuffer; mimeType: string; extension: string }
-  | { type: "ERROR"; error: string };
+  | { type: "ERROR"; error: string; networkLost?: boolean };
 
 const audioChoices: DownloadChoice[] = [
   // Default: YouTube's best stream kept as-is (no second lossy encode).
@@ -279,6 +282,29 @@ export default function App() {
     if (close) setPickerOpen(false);
   }
 
+  // Jobs waiting out a lost connection (job id -> try n, next try at). While any
+  // job is reconnecting, or the browser is offline, no new job starts.
+  const [reconnecting, setReconnecting] = useState<Record<string, { attempt: number; until: number }>>({});
+  const reconnectingRef = useRef(reconnecting);
+  const [offline, setOffline] = useState(() => navigator.onLine === false);
+  const [clock, setClock] = useState(() => Date.now());
+
+  function markReconnecting(id: string, attempt: number, delayMs: number) {
+    const now = Date.now();
+    const next = { ...reconnectingRef.current, [id]: { attempt, until: now + delayMs } };
+    reconnectingRef.current = next;
+    setReconnecting(next);
+    setClock(now);
+  }
+
+  function clearReconnecting(id: string) {
+    if (!(id in reconnectingRef.current)) return;
+    const next = { ...reconnectingRef.current };
+    delete next[id];
+    reconnectingRef.current = next;
+    setReconnecting(next);
+  }
+
   const jobsRef = useRef<CartJob[]>([]);
   const runningRef = useRef(new Set<string>());
   const queueEnabledRef = useRef(false);
@@ -300,10 +326,28 @@ export default function App() {
   // Pump whenever jobs are (re)queued, not only when the list grows: retries and
   // jobs re-queued after a teardown (U10) keep the same length.
   const queuedCount = jobs.filter((job) => job.status === "queued").length;
+  const reconnectCount = Object.keys(reconnecting).length;
   useEffect(() => {
     queueEnabledRef.current = queueEnabled;
     if (queueEnabled) pumpQueue();
-  }, [queueEnabled, concurrency, jobs.length, queuedCount]);
+  }, [queueEnabled, concurrency, jobs.length, queuedCount, reconnectCount, offline]);
+
+  useEffect(() => {
+    const update = () => setOffline(navigator.onLine === false);
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => {
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
+  }, []);
+
+  // Countdown for the reconnect banner; ticks only while it is shown.
+  useEffect(() => {
+    if (reconnectCount === 0) return;
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [reconnectCount]);
 
   useEffect(() => {
     warmUpFFmpeg();
@@ -501,6 +545,21 @@ export default function App() {
   const clearButtonRef = useRef<HTMLButtonElement>(null);
   const keepButtonRef = useRef<HTMLButtonElement>(null);
   const finishedCount = jobs.length - queueStats.queued - queueStats.running;
+  const failedCount = jobs.filter((job) => job.status === "error").length;
+
+  function retryAllFailed() {
+    jobsRef.current.filter((job) => job.status === "error").forEach((job) => retryJob(job.id));
+    if (!queueEnabledRef.current) startQueue();
+  }
+
+  // Banner shows the job furthest into its reconnect tries.
+  const reconnectEntries = Object.values(reconnecting);
+  const reconnectInfo = reconnectEntries.length
+    ? (() => {
+        const worst = reconnectEntries.reduce((a, b) => (b.attempt > a.attempt ? b : a));
+        return { attempt: worst.attempt, seconds: Math.max(0, Math.ceil((worst.until - clock) / 1000)) };
+      })()
+    : null;
   useEffect(() => {
     if (confirmClear) keepButtonRef.current?.focus();
   }, [confirmClear]);
@@ -746,6 +805,7 @@ export default function App() {
     cancelResolversRef.current.get(id)?.();
     cancelResolversRef.current.delete(id);
     runningRef.current.delete(id);
+    clearReconnecting(id);
     updateJob(id, {
       status: "cancelled",
       stage: "Đã hủy",
@@ -794,6 +854,8 @@ export default function App() {
 
   function pumpQueue() {
     if (!queueEnabledRef.current) return;
+    // Lost connection: finish (or wait out) the running jobs, start nothing new.
+    if (navigator.onLine === false || Object.keys(reconnectingRef.current).length > 0) return;
     const slots = Math.max(0, concurrency - runningRef.current.size);
     if (slots === 0) return;
 
@@ -858,10 +920,16 @@ export default function App() {
       if (stale() || cancelledJobsRef.current.has(job.id)) return;
       const message =
         err instanceof Error ? err.message : "Tải xuống thất bại.";
-      failJob(job.id, message, err instanceof ApiError ? err.status : undefined);
+      failJob(
+        job.id,
+        message,
+        err instanceof ApiError ? err.status : undefined,
+        err instanceof NetworkLostError,
+      );
     } finally {
       // Refs now belong to the job's next run (if any); leave them alone.
       if (!stale()) {
+        clearReconnecting(job.id);
         activeWorkersRef.current.delete(job.id);
         activeAbortRef.current.delete(job.id);
         cancelResolversRef.current.delete(job.id);
@@ -871,9 +939,26 @@ export default function App() {
 
   /** Playlists fire many requests; back off and retry when the backend rate-limits us. */
   async function extractStreamWithRetry(job: CartJob) {
+    // Cancel ends a reconnect pause too (downloadOriginalJob replaces this later).
+    const controller = new AbortController();
+    activeAbortRef.current.set(job.id, controller);
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await extractStream(job.video.url, toBackendFormatId(job.choice));
+        return await withReconnect(
+          () => extractStream(job.video.url, toBackendFormatId(job.choice)),
+          {
+            signal: controller.signal,
+            onAttempt: (n, delayMs) => {
+              markReconnecting(job.id, n, delayMs);
+              updateJob(job.id, {
+                stage: "Mất kết nối",
+                detail: `Mất kết nối – thử lại ${n}/${MAX_RECONNECTS} sau ${Math.round(delayMs / 1000)}s.`,
+                updatedAt: Date.now(),
+              });
+            },
+            onRecovered: () => clearReconnecting(job.id),
+          },
+        );
       } catch (err) {
         const rateLimited = err instanceof ApiError && err.status === 429;
         if (
@@ -909,6 +994,11 @@ export default function App() {
         }
         const message = event.data;
         if (message.type === "PROGRESS") {
+          if (message.reconnect) {
+            markReconnecting(job.id, message.reconnect.attempt, message.reconnect.delayMs);
+          } else {
+            clearReconnecting(job.id);
+          }
           updateJob(job.id, {
             status: "processing",
             stage: message.stage ?? "Đang xử lý",
@@ -925,6 +1015,12 @@ export default function App() {
           worker.terminate();
           activeWorkersRef.current.delete(job.id);
           cancelResolversRef.current.delete(job.id);
+          if (message.networkLost) {
+            // The original file comes over the same dead connection: no fallback.
+            failJob(job.id, message.error, undefined, true);
+            resolve();
+            return;
+          }
           void fallbackOriginal(job, stream, message.error).finally(resolve);
           return;
         }
@@ -994,6 +1090,7 @@ export default function App() {
         firstStream.url,
         (progress) => {
           if (cancelledJobsRef.current.has(job.id)) return;
+          clearReconnecting(job.id);
           updateJob(job.id, {
             status: "processing",
             stage: "Đang tải file gốc",
@@ -1004,6 +1101,14 @@ export default function App() {
           });
         },
         controller.signal,
+        (n, delayMs) => {
+          markReconnecting(job.id, n, delayMs);
+          updateJob(job.id, {
+            stage: "Mất kết nối",
+            detail: `Mất kết nối – thử lại ${n}/${MAX_RECONNECTS} sau ${Math.round(delayMs / 1000)}s. Phần đã tải được giữ lại.`,
+            updatedAt: Date.now(),
+          });
+        },
       );
       if (cancelledJobsRef.current.has(job.id)) return;
       const extension =
@@ -1030,7 +1135,7 @@ export default function App() {
       if (cancelledJobsRef.current.has(job.id)) return;
       const message =
         err instanceof Error ? err.message : "Tải file gốc thất bại.";
-      failJob(job.id, message);
+      failJob(job.id, message, undefined, err instanceof NetworkLostError);
     } finally {
       activeAbortRef.current.delete(job.id);
     }
@@ -1102,9 +1207,11 @@ export default function App() {
    * connections, expired stream URLs), queue it again with backoff so one hiccup
    * does not drop a song from a playlist ZIP.
    */
-  function failJob(id: string, message: string, status?: number) {
+  function failJob(id: string, message: string, status?: number, networkLost = false) {
+    clearReconnecting(id);
     const attempt = jobsRef.current.find((job) => job.id === id)?.attempts ?? 1;
-    if (isRetryable(status) && attempt < MAX_JOB_ATTEMPTS) {
+    // networkLost: 10 reconnects already failed; those do not use the 3 normal attempts.
+    if (!networkLost && isRetryable(status) && attempt < MAX_JOB_ATTEMPTS) {
       const delay = retryDelayMs(attempt);
       updateJob(id, {
         status: "queued",
@@ -1127,7 +1234,7 @@ export default function App() {
       phase: "done",
       progress: 100,
       error:
-        attempt > 1 ? `${message} (đã thử ${attempt} lần)` : message,
+        attempt > 1 && !networkLost ? `${message} (đã thử ${attempt} lần)` : message,
       updatedAt: Date.now(),
     });
   }
@@ -1149,6 +1256,7 @@ export default function App() {
   }
 
   function removeJob(id: string) {
+    clearReconnecting(id);
     setJobs((current) => {
       const target = current.find((job) => job.id === id);
       if (target?.downloadUrl) URL.revokeObjectURL(target.downloadUrl);
@@ -1634,7 +1742,13 @@ export default function App() {
                   : `${queueStats.running} đang chạy · ${queueStats.queued} chờ · ${queueStats.done}/${jobs.length} xong${storedLabel ? ` · trình duyệt đang giữ ${storedLabel}` : ""}`}
               </p>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
+              {failedCount > 0 ? (
+                <button onClick={retryAllFailed} className="btn-outline">
+                  <RefreshCcw className="h-4 w-4" />
+                  Thử lại {failedCount} bài lỗi
+                </button>
+              ) : null}
               <button
                 ref={clearButtonRef}
                 onClick={() => setConfirmClear(true)}
@@ -1711,6 +1825,30 @@ export default function App() {
                   Xóa
                 </button>
               </div>
+            </div>
+          ) : null}
+          {reconnectCount > 0 || (offline && queueStats.running + queueStats.queued > 0) ? (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-warn/30 bg-warn/10 px-4 py-3 text-sm text-warn"
+            >
+              <p className="flex min-w-0 items-start gap-2">
+                <WifiOff className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>
+                  {reconnectInfo
+                    ? `Mất kết nối – đang thử kết nối lại (lần ${reconnectInfo.attempt}/${MAX_RECONNECTS}${
+                        reconnectInfo.seconds > 0 ? `, sau ${reconnectInfo.seconds} giây` : ""
+                      }).`
+                    : "Trình duyệt báo đang mất mạng."}{" "}
+                  Phần đã tải được giữ lại; bài mới sẽ bắt đầu khi có mạng.
+                </span>
+              </p>
+              {reconnectInfo ? (
+                <button onClick={retryNow} className="btn-outline shrink-0">
+                  <RefreshCcw className="h-4 w-4" />
+                  Thử ngay
+                </button>
+              ) : null}
             </div>
           ) : null}
           {resumeHint && !queueEnabled && queueStats.queued > 0 ? (
@@ -2329,6 +2467,7 @@ async function fetchStreamBlob(
   streamUrl: string,
   onProgress: (progress: number) => void,
   signal?: AbortSignal,
+  onReconnect?: (attempt: number, delayMs: number) => void,
 ): Promise<Blob> {
   const proxied = `${CORS_PROXY_URL.replace(/\/$/, "")}/?url=${encodeURIComponent(streamUrl)}`;
   // Range chunks: a plain GET of the whole stream is throttled by YouTube (~32 KB/s).
@@ -2336,6 +2475,8 @@ async function fetchStreamBlob(
     signal,
     idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
     onProgress: (percent) => onProgress(Math.round(percent)),
+    // Lost connection: wait and resume from the last byte (up to 10 tries).
+    retry: (fn) => withReconnect(fn, { signal, onAttempt: onReconnect }),
   });
   return new Blob(parts as BlobPart[], {
     type: contentType ?? "application/octet-stream",
